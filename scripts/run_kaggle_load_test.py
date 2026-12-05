@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -32,7 +32,17 @@ REQUIRED_ROUTES = {
     ("delete", "/participations/{participation_id}"),
     ("post", "/matching/requests"),
 }
-SPAWN_RATES = {10: 2, 50: 5, 100: 10}
+SPAWN_RATES = {10: 2, 50: 5, 100: 10, 200: 20}
+DEFAULT_LARGE_SESSIONS = 5000
+CONTENTION_SESSIONS = 5
+MATCHING_POOL_SIZE = 40
+PROFILE_CONFIG = {
+    "read": ("tests/load/locust_read.py", "ReadUser"),
+    "read_large": ("tests/load/locust_read.py", "ReadUser"),
+    "lifecycle": ("tests/load/locust_lifecycle.py", "LifecycleUser"),
+    "contention": ("tests/load/locust_contention.py", "ContentionUser"),
+    "matching": ("tests/load/locust_matching.py", "MatchingUser"),
+}
 
 
 def missing_routes(schema):
@@ -42,32 +52,53 @@ def missing_routes(schema):
     )
 
 
-def prepare_dataset(engine, users, now):
+def prepare_dataset(
+    engine,
+    users,
+    now,
+    *,
+    session_count=30,
+    include_contention=False,
+    include_matching=False,
+):
     from sqlalchemy import select
 
     from app.db.base import Base
-    from app.db.models import SessionModel, UserModel
+    from app.db.models import (
+        MatchingRequestModel,
+        ParticipationModel,
+        SessionModel,
+        UserModel,
+    )
     from app.db.session import create_session_factory
     from scripts.seed import seed_venue
     from scripts.seed_load_data import (
+        N_SESSIONS,
         TEST_PASSWORD,
         build_session_specs,
         build_user_specs,
         create_sessions,
         get_venues,
+        make_start_time,
         make_users,
     )
 
     Base.metadata.create_all(engine)
     factory = create_session_factory(engine)
+    has_accepted_count = hasattr(SessionModel, "accepted_count")
     with factory() as db:
         seed_venue(db)
         db.flush()
         venues = get_venues(db)
-        specs = build_user_specs(extra_users=max(10, users - 30))
+        host_count = N_SESSIONS if session_count == N_SESSIONS else max(N_SESSIONS, 100)
+        specs = build_user_specs(
+            extra_users=max(10, users - host_count),
+            host_count=host_count,
+        )
         readers = make_users(db, specs, now)
-        session_specs = build_session_specs(specs, now)
+        session_specs = build_session_specs(specs, now, session_count=session_count)
         create_sessions(db, session_specs, venues, readers, now)
+        shared_hash = readers[0].password_hash
         pairs = []
         for index in range(users):
             credentials = {}
@@ -77,7 +108,7 @@ def prepare_dataset(engine, users, now):
                     UserModel(
                         email=email,
                         display_name=f"Load {index} {role}",
-                        password_hash=readers[0].password_hash,
+                        password_hash=shared_hash,
                         skill_level=9,
                         gender=gender,
                         created_at=now,
@@ -86,8 +117,169 @@ def prepare_dataset(engine, users, now):
                 )
                 credentials[role] = {"email": email, "password": TEST_PASSWORD}
             pairs.append(credentials)
+
+        contention_manifest = None
+        if include_contention:
+            contention_hosts = []
+            for idx in range(CONTENTION_SESSIONS):
+                host_email = f"contention_host_{idx}@example.com"
+                host_model = UserModel(
+                    email=host_email,
+                    display_name=f"Contention Host {idx}",
+                    password_hash=shared_hash,
+                    skill_level=9,
+                    gender="MALE",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(host_model)
+                contention_hosts.append((host_model, host_email))
+            db.flush()
+
+            contention_sessions = []
+            for idx, (host_model, host_email) in enumerate(contention_hosts):
+                # Kèo 0 và 1 cố ý trùng khung giờ để kiểm khóa chồng lịch; kèo 2..4 lệch ngày.
+                day_offset = 2 if idx < 2 else idx + 1
+                starts_at = make_start_time(day_offset, 19, 30, now)
+                ends_at = starts_at + timedelta(minutes=120)
+                session_kwargs = {
+                    "host_user_id": host_model.id,
+                    "venue_id": venues[idx % len(venues)].id,
+                    "title": f"[CONTENTION] Kèo tranh chấp {idx + 1}",
+                    "notes": "Kèo dùng chung cho kịch bản tranh chấp cao",
+                    "starts_at": starts_at,
+                    "ends_at": ends_at,
+                    "play_type": "DOUBLES",
+                    "fee_male_vnd": 60_000,
+                    "fee_female_vnd": 40_000,
+                    "min_level": 1,
+                    "max_level": 19,
+                    "gender_policy": "ANY",
+                    "status": "OPEN",
+                    "created_at": now,
+                    "cancelled_at": None,
+                }
+                if has_accepted_count:
+                    session_kwargs["accepted_count"] = 1
+                game = SessionModel(**session_kwargs)
+                db.add(game)
+                db.flush()
+                db.add(
+                    ParticipationModel(
+                        user_id=host_model.id,
+                        session_id=game.id,
+                        status="ACCEPTED",
+                        gender_at_join="MALE",
+                        quoted_fee_vnd=60_000,
+                        created_at=now,
+                        decided_at=now,
+                        cancelled_at=None,
+                    )
+                )
+                contention_sessions.append(
+                    {
+                        "session_id": game.id,
+                        "host": {"email": host_email, "password": TEST_PASSWORD},
+                    }
+                )
+
+            contention_players = []
+            for idx in range(users):
+                player_email = f"contention_player_{idx}@example.com"
+                db.add(
+                    UserModel(
+                        email=player_email,
+                        display_name=f"Contention Player {idx}",
+                        password_hash=shared_hash,
+                        skill_level=9,
+                        gender="FEMALE",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                contention_players.append({"email": player_email, "password": TEST_PASSWORD})
+
+            contention_manifest = {
+                "sessions": contention_sessions,
+                "players": contention_players,
+            }
+
+        matching_manifest = None
+        if include_matching:
+            slot_starts = [
+                make_start_time(2, 19, 30, now),
+                make_start_time(3, 19, 30, now),
+            ]
+            slots = [
+                {"starts_at": s.isoformat(), "ends_at": (s + timedelta(minutes=120)).isoformat()}
+                for s in slot_starts
+            ]
+            target_venues = [venue.id for venue in venues[:2]]
+
+            # Tạo sẵn nhóm ứng viên ACTIVE ở sân/khung giờ nóng để ép bài toán tổ hợp.
+            pool_budgets = (30_000, 50_000, 60_000, 75_000)
+            pool_users = []
+            for idx in range(MATCHING_POOL_SIZE):
+                pool_user = UserModel(
+                    email=f"matching_pool_{idx}@example.com",
+                    display_name=f"Match Pool {idx}",
+                    password_hash=shared_hash,
+                    skill_level=1 + (idx * 5) % 19,
+                    gender="MALE" if idx % 2 == 0 else "FEMALE",
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(pool_user)
+                pool_users.append(pool_user)
+            db.flush()
+
+            for idx, pool_user in enumerate(pool_users):
+                budget = pool_budgets[idx % len(pool_budgets)]
+                db.add(
+                    MatchingRequestModel(
+                        user_id=pool_user.id,
+                        venue_id=target_venues[0],
+                        starts_at=slot_starts[0],
+                        ends_at=slot_starts[0] + timedelta(minutes=120),
+                        play_type="DOUBLES",
+                        proposed_fee_male_vnd=min(60_000, budget),
+                        proposed_fee_female_vnd=min(40_000, budget),
+                        budget_max_vnd=budget,
+                        gender_policy="ANY",
+                        status="ACTIVE",
+                        closed_reason=None,
+                        created_at=now + timedelta(seconds=idx),
+                        closed_at=None,
+                    )
+                )
+
+            matching_actors = []
+            for idx in range(users):
+                actor_email = f"matching_actor_{idx}@example.com"
+                gender = "MALE" if idx % 2 == 0 else "FEMALE"
+                db.add(
+                    UserModel(
+                        email=actor_email,
+                        display_name=f"Match Actor {idx}",
+                        password_hash=shared_hash,
+                        skill_level=1 + (idx * 3) % 19,
+                        gender=gender,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                matching_actors.append(
+                    {"email": actor_email, "password": TEST_PASSWORD, "gender": gender}
+                )
+
+            matching_manifest = {
+                "actors": matching_actors,
+                "venue_ids": target_venues,
+                "slots": slots,
+            }
+
         db.commit()
-        return {
+        manifest = {
             "read": [{"email": user.email, "password": TEST_PASSWORD} for user in readers[:users]],
             "pairs": pairs,
             "venue_ids": [venue.id for venue in venues],
@@ -100,6 +292,11 @@ def prepare_dataset(engine, users, now):
                 ).encode()
             ).hexdigest(),
         }
+        if contention_manifest is not None:
+            manifest["contention"] = contention_manifest
+        if matching_manifest is not None:
+            manifest["matching"] = matching_manifest
+        return manifest
 
 
 def check_invariants(engine):
@@ -126,16 +323,28 @@ def check_invariants(engine):
         }
 
 
-def run_case(profile, users, output, seed):
+def run_case(profile, users, output, seed, *, sessions_count=None):
     from app.db.session import create_db_engine
 
+    resolved_sessions = (
+        sessions_count
+        if sessions_count is not None
+        else (DEFAULT_LARGE_SESSIONS if profile == "read_large" else 30)
+    )
     prefix = output / f"locust-{profile}-{users}u"
     now = datetime.now(timezone.utc)
     with tempfile.TemporaryDirectory(prefix="matchmate-load-") as temporary:
         temporary = Path(temporary)
         database_url = f"sqlite:///{temporary / 'load.db'}"
         engine = create_db_engine(database_url)
-        manifest = prepare_dataset(engine, users, now)
+        manifest = prepare_dataset(
+            engine,
+            users,
+            now,
+            session_count=resolved_sessions,
+            include_contention=(profile == "contention"),
+            include_matching=(profile == "matching"),
+        )
         encoded = json.dumps(manifest, sort_keys=True)
         manifest_path = temporary / "actors.json"
         manifest_path.write_text(encoded)
@@ -153,6 +362,7 @@ def run_case(profile, users, output, seed):
             "MM_LOAD_USERS": str(users),
             "MM_LOAD_SEED": str(seed),
         }
+        workload, user_class = PROFILE_CONFIG[profile]
         with prefix.with_suffix(".log").open("w") as log:
             server = subprocess.Popen(
                 [
@@ -186,7 +396,6 @@ def run_case(profile, users, output, seed):
                                 f"Server không khởi động; xem {prefix}.log"
                             ) from None
                         time.sleep(0.1)
-                workload = f"tests/load/locust_{profile}.py"
                 result = subprocess.run(
                     [
                         sys.executable,
@@ -200,12 +409,12 @@ def run_case(profile, users, output, seed):
                         "--users",
                         str(users),
                         "--spawn-rate",
-                        str(SPAWN_RATES[users]),
+                        str(SPAWN_RATES.get(users, max(1, users // 10))),
                         "--html",
                         f"{prefix}-report.html",
                         "--csv",
                         str(prefix),
-                        "ReadUser" if profile == "read" else "LifecycleUser",
+                        user_class,
                     ],
                     env=env,
                     stdout=log,
@@ -231,11 +440,17 @@ def run_case(profile, users, output, seed):
                 "errors": {},
             }
         )
+        actor_accounts = (
+            users * 2
+            if profile == "lifecycle"
+            else (users + CONTENTION_SESSIONS if profile == "contention" else users)
+        )
         metadata.update(
             profile=profile,
             virtual_users=users,
-            actor_accounts=users * (2 if profile == "lifecycle" else 1),
-            spawn_rate=SPAWN_RATES[users],
+            actor_accounts=actor_accounts,
+            sessions_count=resolved_sessions,
+            spawn_rate=SPAWN_RATES.get(users, max(1, users // 10)),
             workers=1,
             exit_code=exit_code,
             sqlite_busy_timeout_ms=int(env.get("SQLITE_BUSY_TIMEOUT_MS", "5000")),
@@ -272,13 +487,37 @@ def run_case(profile, users, output, seed):
         return metadata
 
 
+def resolve_profiles(profile: str) -> tuple[str, ...]:
+    if profile == "full":
+        return ("read", "lifecycle")
+    if profile == "phase2_extra":
+        return ("read_large", "contention", "matching")
+    if profile == "all":
+        return ("read", "lifecycle", "read_large", "contention", "matching")
+    return (profile,)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=("full", "read", "lifecycle"), default="full")
     parser.add_argument(
-        "--users", type=int, nargs="+", choices=(10, 50, 100), default=[10, 50, 100]
+        "--profile",
+        choices=(
+            "full",
+            "read",
+            "lifecycle",
+            "read_large",
+            "contention",
+            "matching",
+            "phase2_extra",
+            "all",
+        ),
+        default="full",
+    )
+    parser.add_argument(
+        "--users", type=int, nargs="+", choices=(10, 50, 100, 200), default=[10, 50, 100]
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--sessions-count", type=int, default=None)
     args = parser.parse_args()
     from app.main import app
 
@@ -294,12 +533,23 @@ def main():
         return 2
     output = Path("artifacts").resolve()
     output.mkdir(exist_ok=True)
-    profiles = ("read", "lifecycle") if args.profile == "full" else (args.profile,)
+    profiles = resolve_profiles(args.profile)
     results = []
     for profile in profiles:
         for users in args.users:
             print(f"Chạy {profile}: {users} virtual users", flush=True)
-            results.append(run_case(profile, users, output, args.seed))
+            if args.sessions_count is None:
+                results.append(run_case(profile, users, output, args.seed))
+            else:
+                results.append(
+                    run_case(
+                        profile,
+                        users,
+                        output,
+                        args.seed,
+                        sessions_count=args.sessions_count,
+                    )
+                )
     rows = [
         "# Kết quả tải",
         "",

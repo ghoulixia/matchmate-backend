@@ -9,6 +9,7 @@ import pytest
 class FakeResponse:
     def __init__(self, data, status, errors):
         self.data, self.status_code, self.errors = data, status, errors
+        self.succeeded = False
 
     def __enter__(self):
         return self
@@ -19,18 +20,31 @@ class FakeResponse:
     def json(self):
         return self.data
 
+    def success(self):
+        self.succeeded = True
+
     def failure(self, message):
         self.errors.append(message)
 
 
 class FakeClient:
-    def __init__(self, responses):
-        self.responses, self.calls, self.errors = responses, [], []
+    def __init__(self, responses, statuses=None):
+        self.responses, self.statuses = responses, statuses
+        self.calls, self.errors = [], []
 
     def request(self, method, path, **kwargs):
-        data = self.responses[len(self.calls)]
+        idx = len(self.calls)
+        data = self.responses[idx]
         self.calls.append((method, path, kwargs))
-        status = 201 if method == "POST" and path in ("/sessions", "/participations") else 200
+        if self.statuses is not None:
+            status = self.statuses[idx]
+        else:
+            status = (
+                201
+                if method == "POST"
+                and path in ("/sessions", "/participations", "/matching/requests")
+                else 200
+            )
         return FakeResponse(data, status, self.errors)
 
 
@@ -134,3 +148,123 @@ def test_lifecycle_stops_when_create_returns_only_id(workload):
     user.lifecycle_round()
     assert user.client.errors == ["Response thiếu field theo contract"]
     assert len(user.client.calls) == 1
+
+
+@pytest.fixture
+def contention_user(monkeypatch):
+    monkeypatch.setenv("LOCUST_SKIP_MONKEY_PATCH", "1")
+    pytest.importorskip("locust", reason="Cài requirements-load.txt để kiểm workload")
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    from locust.env import Environment
+    from locust_contention import ContentionUser
+
+    monkeypatch.setattr(ContentionUser, "host", "http://127.0.0.1")
+
+    def make(responses, statuses):
+        user = ContentionUser(Environment())
+        user.client = FakeClient(responses, statuses=statuses)
+        user.rng = random.Random(42)
+        user.active_participations = {}
+        user.headers = {"Authorization": "Bearer player"}
+        user.host_headers = {"Authorization": "Bearer host"}
+        user.manifest = {
+            "contention": {
+                "sessions": [{"session_id": 10, "host": {}}],
+                "players": [{}],
+            }
+        }
+        return user
+
+    return make
+
+
+def test_contention_treats_business_409_as_valid_and_503_as_failure(contention_user):
+    user = contention_user(
+        responses=[
+            {"error": {"code": "SESSION_FULL"}},
+            {"error": {"code": "DATABASE_BUSY"}},
+        ],
+        statuses=[409, 503],
+    )
+    user.compete_join_or_withdraw()
+    assert user.client.errors == []
+
+    user.compete_join_or_withdraw()
+    assert user.client.errors == ["HTTP_503"]
+
+
+def test_contention_join_then_withdraw_and_host_approve(contention_user):
+    user = contention_user(
+        responses=[
+            {"id": 77, "status": "PENDING", "session": {"id": 10}},
+            {"id": 77, "status": "CANCELLED", "session": {"id": 10}},
+            {"id": 10, "management": {"participations": [{"id": 88, "status": "PENDING"}]}},
+            {"error": {"code": "INVALID_STATE"}},
+        ],
+        statuses=[201, 200, 200, 409],
+    )
+    user.compete_join_or_withdraw()
+    assert user.active_participations == {10: 77}
+    user.compete_join_or_withdraw()
+    assert user.active_participations == {}
+    user.host_approve_pending()
+    assert user.client.errors == []
+
+
+@pytest.fixture
+def matching_user(monkeypatch):
+    monkeypatch.setenv("LOCUST_SKIP_MONKEY_PATCH", "1")
+    pytest.importorskip("locust", reason="Cài requirements-load.txt để kiểm workload")
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    from locust.env import Environment
+    from locust_matching import MatchingUser
+
+    monkeypatch.setattr(MatchingUser, "host", "http://127.0.0.1")
+
+    def make(responses, statuses):
+        user = MatchingUser(Environment())
+        user.client = FakeClient(responses, statuses=statuses)
+        user.rng = random.Random(42)
+        user.headers = {"Authorization": "Bearer matcher"}
+        user.manifest = {
+            "matching": {
+                "actors": [{"email": "m@example.com", "password": "pw", "gender": "MALE"}],
+                "venue_ids": [1, 2],
+                "slots": [
+                    {
+                        "starts_at": "2030-11-03T12:30:00+00:00",
+                        "ends_at": "2030-11-03T14:30:00+00:00",
+                    }
+                ],
+            }
+        }
+        return user
+
+    return make
+
+
+def test_matching_workload_validates_contract(matching_user):
+    valid_suggestion = {
+        "capacity": 4,
+        "requires_confirmation": True,
+        "members": [{"id": i} for i in range(4)],
+    }
+    bad_suggestion = {
+        "capacity": 4,
+        "requires_confirmation": True,
+        "members": [{"id": 1}],
+    }
+    user = matching_user(
+        responses=[
+            {"request": {"id": 1, "status": "ACTIVE"}, "suggestion": None},
+            {"request": {"id": 2, "status": "ACTIVE"}, "suggestion": valid_suggestion},
+            {"request": {"id": 3, "status": "ACTIVE"}, "suggestion": bad_suggestion},
+        ],
+        statuses=[201, 201, 201],
+    )
+    user.submit_matching_request()
+    user.submit_matching_request()
+    assert user.client.errors == []
+
+    user.submit_matching_request()
+    assert user.client.errors == ["số lượng members trong suggestion không khớp capacity"]
