@@ -3,10 +3,23 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import func, select
 
-from app.db.models import ParticipationModel, SessionModel, UserModel, VenueModel
+from app.db.models import (
+    MatchingRequestModel,
+    ParticipationModel,
+    SessionModel,
+    UserModel,
+    VenueModel,
+)
 from app.features.auth.security import Argon2PasswordHasher
-from scripts.run_kaggle_load_test import check_invariants, missing_routes, prepare_dataset
-from scripts.seed_load_data import TEST_PASSWORD
+from scripts.run_kaggle_load_test import (
+    CONTENTION_SESSIONS,
+    MATCHING_POOL_SIZE,
+    check_invariants,
+    missing_routes,
+    prepare_dataset,
+    resolve_profiles,
+)
+from scripts.seed_load_data import TEST_PASSWORD, check_target_db
 
 
 @pytest.mark.parametrize("users", [10, 100])
@@ -120,3 +133,65 @@ def test_runner_writes_summary_to_artifacts_not_docs(monkeypatch, tmp_path):
     summary = (tmp_path / "artifacts" / "summary.md").read_text()
     assert "| read | test | 10 | True | 6.5 | 11 | 14 | 34 |" in summary
     assert not (tmp_path / "docs").exists()
+
+
+def test_large_session_dataset_has_zero_invariants(db_engine):
+    now = datetime(2030, 11, 1, tzinfo=timezone.utc)
+    manifest = prepare_dataset(db_engine, 20, now, session_count=500)
+    assert len(manifest["session_ids"]) == 500
+    assert len(manifest["read"]) == 20
+    with db_engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(SessionModel)) == 500
+        assert connection.scalar(select(func.count()).select_from(ParticipationModel)) == 500
+    assert not any(check_invariants(db_engine).values())
+
+
+def test_contention_and_matching_datasets_have_zero_invariants(db_engine):
+    now = datetime(2030, 11, 1, tzinfo=timezone.utc)
+    manifest = prepare_dataset(
+        db_engine,
+        10,
+        now,
+        include_contention=True,
+        include_matching=True,
+    )
+    assert len(manifest["contention"]["sessions"]) == CONTENTION_SESSIONS
+    assert len(manifest["contention"]["players"]) == 10
+    assert len(manifest["matching"]["actors"]) == 10
+    assert len(manifest["matching"]["venue_ids"]) == 2
+    assert len(manifest["matching"]["slots"]) == 2
+    with db_engine.connect() as connection:
+        assert (
+            connection.scalar(select(func.count()).select_from(MatchingRequestModel))
+            == MATCHING_POOL_SIZE
+        )
+    assert not any(check_invariants(db_engine).values())
+
+
+def test_check_target_db_allows_sqlite_and_local_postgres(monkeypatch):
+    for url in (
+        "sqlite:///./app.db",
+        "postgresql+psycopg://matchmate:matchmate@localhost:5432/matchmate",
+        "postgresql+psycopg://matchmate:matchmate@127.0.0.1:5432/matchmate",
+        "postgresql+psycopg://matchmate:matchmate@postgres:5432/matchmate",
+    ):
+        monkeypatch.setenv("DATABASE_URL", url)
+        monkeypatch.delenv("ALLOW_NON_LOCAL_SEED", raising=False)
+        check_target_db()
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@prod.example.com:5432/db")
+    with pytest.raises(SystemExit):
+        check_target_db()
+
+
+def test_resolve_profiles():
+    assert resolve_profiles("full") == ("read", "lifecycle")
+    assert resolve_profiles("phase2_extra") == ("read_large", "contention", "matching")
+    assert resolve_profiles("all") == (
+        "read",
+        "lifecycle",
+        "read_large",
+        "contention",
+        "matching",
+    )
+    assert resolve_profiles("contention") == ("contention",)
