@@ -1,9 +1,13 @@
 from collections.abc import Callable, Iterator
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.responses import JSONResponse
 
+from app.api.error_handlers import make_error_response
 from app.api.schemas import ErrorResponse
 from app.features.auth.contracts import TokenIssuer
+from app.features.auth.dependencies import provide_login_rate_limiter
+from app.features.auth.rate_limiter import LoginRateLimiter
 from app.features.auth.schemas import LoginRequest, RegisterRequest, TokenData, UserSelf
 from app.features.auth.service import AuthService
 
@@ -40,7 +44,7 @@ def create_auth_router(
     )
     def register(
         payload: RegisterRequest,
-        service: AuthService = Depends(service_provider, scope="function"),
+        service: AuthService = Depends(service_provider),
     ) -> UserSelf:
         user = service.register(
             email=str(payload.email),
@@ -66,6 +70,7 @@ def create_auth_router(
 def create_login_router(
     service_provider: Callable[..., AuthService | Iterator[AuthService]],
     token_issuer_provider: Callable[..., TokenIssuer],
+    rate_limiter_provider: Callable[..., LoginRateLimiter] = provide_login_rate_limiter,
 ) -> APIRouter:
     router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -75,14 +80,37 @@ def create_login_router(
         responses={
             401: {"model": ErrorResponse, "description": "INVALID_CREDENTIALS"},
             422: {"model": ErrorResponse, "description": "VALIDATION_ERROR"},
+            429: {
+                "model": ErrorResponse,
+                "description": "RATE_LIMIT_EXCEEDED: vượt giới hạn đăng nhập",
+                "headers": {
+                    "Retry-After": {
+                        "description": "Thời gian chờ trước khi thử lại, tính bằng giây",
+                        "schema": {"type": "integer", "example": 60},
+                    }
+                },
+            },
             503: {"model": ErrorResponse, "description": "DATABASE_BUSY"},
         },
     )
     def login(
         payload: LoginRequest,
-        service: AuthService = Depends(service_provider, scope="function"),
+        request: Request,
+        service: AuthService = Depends(service_provider),
         token_issuer: TokenIssuer = Depends(token_issuer_provider),
-    ) -> TokenData:
+        rate_limiter: LoginRateLimiter = Depends(rate_limiter_provider),
+    ) -> TokenData | JSONResponse:
+        client_ip = request.client.host if request.client else "unknown"
+        allowed, retry_after = rate_limiter.check(client_ip, str(payload.email))
+        if not allowed:
+            return make_error_response(
+                request,
+                status_code=429,
+                code="RATE_LIMIT_EXCEEDED",
+                message="Quá nhiều lần đăng nhập, vui lòng thử lại sau",
+                headers={"Retry-After": str(retry_after)},
+            )
+
         result = service.login(
             email=str(payload.email),
             password=payload.password,

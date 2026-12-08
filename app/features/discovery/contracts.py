@@ -144,6 +144,12 @@ class MatchingFilter:
     ends_at: datetime
     exclude_user_id: int
     now: datetime
+    caller_skill_level: int | None = None
+    caller_gender: Gender | None = None
+    caller_gender_policy: GenderPolicy | None = None
+    proposed_fee_male_vnd: int | None = None
+    proposed_fee_female_vnd: int | None = None
+    max_candidates: int | None = None
 
 
 @dataclass(frozen=True)
