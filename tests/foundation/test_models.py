@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine, inspect, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateIndex
 
 from app.db.base import Base
 from app.db.models import (
@@ -40,6 +42,43 @@ def test_creates_five_tables(db_engine: Engine) -> None:
         "participations",
         "matching_requests",
     }
+    session_columns = {
+        column["name"]: column for column in inspect(db_engine).get_columns("sessions")
+    }
+    assert session_columns["accepted_count"]["nullable"] is False
+    assert session_columns["accepted_count"]["default"] == "0"
+
+
+def test_partial_unique_indexes_keep_predicates_on_postgres() -> None:
+    indexes = {
+        index.name: index
+        for table in (ParticipationModel.__table__, MatchingRequestModel.__table__)
+        for index in table.indexes
+    }
+
+    participation_sql = str(
+        CreateIndex(indexes["uq_participations_active"]).compile(dialect=postgresql.dialect())
+    )
+    matching_sql = str(
+        CreateIndex(indexes["uq_matching_requests_active_user"]).compile(
+            dialect=postgresql.dialect()
+        )
+    )
+
+    assert "WHERE status IN ('PENDING', 'ACCEPTED')" in participation_sql
+    assert "WHERE status = 'ACTIVE'" in matching_sql
+
+
+def test_required_composite_indexes_are_defined() -> None:
+    indexes = {
+        (table.name, tuple(column.name for column in index.columns))
+        for table in (VenueModel.__table__, SessionModel.__table__)
+        for index in table.indexes
+    }
+
+    assert ("sessions", ("status", "starts_at", "venue_id")) in indexes
+    assert ("sessions", ("host_user_id", "starts_at")) in indexes
+    assert ("venues", ("is_active", "district_code")) in indexes
 
 
 def test_venue_round_trip(db_engine: Engine) -> None:
@@ -182,6 +221,7 @@ def session_data(db_engine: Engine) -> tuple[int, int]:
             min_level=8,
             max_level=10,
             created_at=now,
+            accepted_count=1,
         )
         session.add(game)
         session.flush()
@@ -199,6 +239,24 @@ def session_data(db_engine: Engine) -> tuple[int, int]:
         )
         session.commit()
         return player.id, game.id
+
+
+def test_rejects_negative_accepted_count(
+    db_engine: Engine,
+    session_data: tuple[int, int],
+) -> None:
+    _, game_id = session_data
+    factory = create_session_factory(db_engine)
+
+    with factory() as session:
+        game = session.get(SessionModel, game_id)
+        assert game is not None
+        game.accepted_count = -1
+
+        with pytest.raises(IntegrityError) as caught:
+            session.flush()
+
+        assert caught.value.orig.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_CHECK
 
 
 @pytest.mark.parametrize("existing_status", ["PENDING", "ACCEPTED"])

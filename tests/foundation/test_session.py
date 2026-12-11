@@ -5,8 +5,20 @@ import sys
 from pathlib import Path
 
 import pytest
+from sqlalchemy import make_url
+from sqlalchemy.pool import QueuePool
 
 from app.db.session import create_db_engine
+
+
+def test_postgres_engine_uses_pooled_connections() -> None:
+    engine = create_db_engine("postgresql+psycopg://user:password@localhost/matchmate")
+
+    try:
+        assert engine.dialect.name == "postgresql"
+        assert isinstance(engine.pool, QueuePool)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("busy_timeout", [None, 1200])
@@ -31,11 +43,25 @@ def test_pragmas_on_every_connection(
             for connection in (first, second):
                 foreign_keys = connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one()
                 timeout = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+                journal_mode = connection.exec_driver_sql("PRAGMA journal_mode").scalar_one()
 
                 assert foreign_keys == 1
                 assert timeout == expected_timeout
+                assert journal_mode.lower() == "wal"
     finally:
         # Trả tài nguyên để pytest dọn thư mục tạm.
+        engine.dispose()
+
+
+def test_in_memory_sqlite_does_not_enable_wal() -> None:
+    engine = create_db_engine("sqlite:///:memory:")
+
+    try:
+        with engine.connect() as connection:
+            journal_mode = connection.exec_driver_sql("PRAGMA journal_mode").scalar_one()
+
+        assert journal_mode.lower() == "memory"
+    finally:
         engine.dispose()
 
 
@@ -55,4 +81,4 @@ def test_runtime_engine_uses_explicit_test_database(tmp_path):
         check=True,
         env=os.environ | {"DATABASE_URL": database_url, "SQLITE_BUSY_TIMEOUT_MS": "1200"},
     )
-    assert json.loads(result.stdout) == {"url": database_url, "timeout": 1200}
+    assert json.loads(result.stdout) == {"url": str(make_url(database_url)), "timeout": 1200}

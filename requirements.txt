@@ -4,5 +4,6 @@ uvicorn
 email-validator
 pwdlib[argon2]
 SQLAlchemy
+psycopg[binary]
 PyJWT
 python-dotenv

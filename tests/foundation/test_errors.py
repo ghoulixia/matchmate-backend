@@ -37,6 +37,23 @@ def test_does_not_guess_busy_from_message() -> None:
     assert is_database_busy(error) is False
 
 
+@pytest.mark.parametrize("sqlstate", ["55P03", "40P01"])
+def test_classifies_postgres_lock_errors(sqlstate: str) -> None:
+    original = Exception("PostgreSQL lock error")
+    original.sqlstate = sqlstate
+    error = DBAPIError(None, None, original)
+
+    assert is_database_busy(error) is True
+
+
+def test_does_not_classify_other_postgres_errors_as_busy() -> None:
+    original = Exception("PostgreSQL constraint error")
+    original.sqlstate = "23505"
+    error = DBAPIError(None, None, original)
+
+    assert is_database_busy(error) is False
+
+
 def test_recognizes_real_write_lock_timeout(tmp_path: Path) -> None:
     """Connection thứ hai hết thời gian chờ khi writer đầu giữ khóa."""
     engine = create_db_engine(

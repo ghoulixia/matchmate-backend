@@ -22,8 +22,13 @@ class VenueModel(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "is_active IN (0, 1)",
+            "is_active IN (FALSE, TRUE)",
             name="ck_venues_is_active",
+        ),
+        Index(
+            "ix_venues_is_active_district_code",
+            "is_active",
+            "district_code",
         ),
     )
 
@@ -113,6 +118,21 @@ class SessionModel(Base):
             "OR (status = 'CANCELLED' AND cancelled_at IS NOT NULL)",
             name="ck_sessions_cancelled_at",
         ),
+        CheckConstraint(
+            "accepted_count >= 0",
+            name="ck_sessions_accepted_count_non_negative",
+        ),
+        Index(
+            "ix_sessions_status_starts_at_venue_id",
+            "status",
+            "starts_at",
+            "venue_id",
+        ),
+        Index(
+            "ix_sessions_host_user_id_starts_at",
+            "host_user_id",
+            "starts_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -129,6 +149,12 @@ class SessionModel(Base):
 
     # Sức chứa suy từ play_type: đơn 2, đôi 4; không lưu cột capacity.
     play_type: Mapped[str] = mapped_column(String, nullable=False)
+    accepted_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
     fee_male_vnd: Mapped[int] = mapped_column(Integer, nullable=False)
     fee_female_vnd: Mapped[int] = mapped_column(Integer, nullable=False)
 
@@ -166,6 +192,7 @@ class ParticipationModel(Base):
             "session_id",
             unique=True,
             sqlite_where=text("status IN ('PENDING', 'ACCEPTED')"),
+            postgresql_where=text("status IN ('PENDING', 'ACCEPTED')"),
         ),
         Index(
             "ix_participations_session_status",
@@ -234,6 +261,7 @@ class MatchingRequestModel(Base):
             "user_id",
             unique=True,
             sqlite_where=text("status = 'ACTIVE'"),
+            postgresql_where=text("status = 'ACTIVE'"),
         ),
         Index(
             "ix_matching_requests_candidates",
