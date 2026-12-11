@@ -73,12 +73,29 @@ def _build_settings(
     )
 
 
-def load_settings() -> Settings:
+def _ensure_dotenv_loaded() -> None:
     global _dotenv_loaded
 
     if not _dotenv_loaded or "JWT_SECRET_KEY" not in os.environ:
         load_dotenv(_ENV_PATH, override=False)
         _dotenv_loaded = True
+
+
+def get_env_str(name: str, default: str = "") -> str:
+    _ensure_dotenv_loaded()
+    return os.environ.get(name, default).strip()
+
+
+def get_env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    _ensure_dotenv_loaded()
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return max(minimum, int(raw))
+
+
+def load_settings() -> Settings:
+    _ensure_dotenv_loaded()
 
     return _build_settings(
         os.environ.get("JWT_SECRET_KEY", ""),

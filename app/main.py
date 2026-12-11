@@ -3,6 +3,7 @@
 from fastapi import FastAPI
 
 from app.api.error_handlers import register_error_handlers
+from app.cache import get_cache_stats_tuple
 from app.features.auth.dependencies import (
     provide_login_service,
     provide_registration_service,
@@ -29,6 +30,7 @@ app.add_middleware(JwtMiddleware)
 app.add_middleware(MetricsMiddleware, registry=metrics_registry)
 
 register_error_handlers(app)
+metrics_registry.register_cache_stats_provider(get_cache_stats_tuple)
 
 app.include_router(create_auth_router(provide_registration_service))
 app.include_router(

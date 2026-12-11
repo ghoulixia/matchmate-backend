@@ -1,18 +1,9 @@
 import hashlib
-import os
 import time
 from threading import Lock
 
 from app.cache import get_cache
-from app.config import load_settings
-
-
-def _resolve_rate_limit() -> int:
-    try:
-        return load_settings().login_rate_limit_per_min
-    except ValueError:
-        raw = int(os.environ.get("LOGIN_RATE_LIMIT_PER_MIN", "30"))
-        return max(0, raw)
+from app.config import get_env_int
 
 
 class LoginRateLimiter:
@@ -25,7 +16,7 @@ class LoginRateLimiter:
         self._buckets: dict[str, tuple[int, int]] = {}
 
     def check(self, client_ip: str, email: str) -> tuple[bool, int]:
-        limit = _resolve_rate_limit()
+        limit = get_env_int("LOGIN_RATE_LIMIT_PER_MIN", 30, minimum=0)
         if limit <= 0:
             return True, 0
 

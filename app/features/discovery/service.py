@@ -36,11 +36,6 @@ from app.features.discovery.contracts import (
 CAPACITY = {PlayType.SINGLES: 2, PlayType.DOUBLES: 4}
 MAX_RANK_SPREAD = 2
 MAX_MATCHING_CANDIDATES = 200
-_POLICY_MASK = {
-    GenderPolicy.MALE_ONLY: 1,
-    GenderPolicy.FEMALE_ONLY: 2,
-    GenderPolicy.ANY: 3,
-}
 
 
 def policy_allows(policy: GenderPolicy, gender: Gender) -> bool:
@@ -140,9 +135,16 @@ def find_group(
     if need == 1:
         return build_suggestion([caller_member, compatible[0]], caller_request, capacity)
 
-    caller_bit = 1 if caller.gender == Gender.MALE else 2
-    caller_allowed = _POLICY_MASK[caller_request.gender_policy]
-    dead_states: set[tuple[int, int, int, int, int, int]] = set()
+    caller_has_male = caller.gender == Gender.MALE
+    caller_has_female = caller.gender == Gender.FEMALE
+    if caller_request.gender_policy == GenderPolicy.MALE_ONLY:
+        caller_required_gender: Gender | None = Gender.MALE
+    elif caller_request.gender_policy == GenderPolicy.FEMALE_ONLY:
+        caller_required_gender = Gender.FEMALE
+    else:
+        caller_required_gender = None
+
+    dead_states: set[tuple[int, int, int, int, bool, bool, Gender | None]] = set()
     chosen: list[tuple[PlayerSummary, MatchingRequestRecord]] = []
 
     def dfs(
@@ -150,14 +152,15 @@ def find_group(
         remaining: int,
         min_rank: int,
         max_rank: int,
-        present_mask: int,
-        allowed_mask: int,
+        has_male: bool,
+        has_female: bool,
+        required_gender: Gender | None,
     ) -> bool:
         if remaining == 0:
             return True
         if len(compatible) - start < remaining:
             return False
-        state = (start, remaining, min_rank, max_rank, present_mask, allowed_mask)
+        state = (start, remaining, min_rank, max_rank, has_male, has_female, required_gender)
         if state in dead_states:
             return False
 
@@ -168,23 +171,47 @@ def find_group(
             if new_max - new_min > MAX_RANK_SPREAD:
                 continue
 
-            g_bit = 1 if player.gender == Gender.MALE else 2
-            if (allowed_mask & g_bit) == 0:
-                continue
-            new_present = present_mask | g_bit
-            new_allowed = allowed_mask & _POLICY_MASK[req.gender_policy]
-            if (new_allowed & new_present) != new_present:
+            if required_gender is not None and player.gender != required_gender:
                 continue
 
+            next_has_male = has_male or player.gender == Gender.MALE
+            next_has_female = has_female or player.gender == Gender.FEMALE
+            if req.gender_policy == GenderPolicy.MALE_ONLY:
+                if next_has_female or required_gender == Gender.FEMALE:
+                    continue
+                next_required: Gender | None = Gender.MALE
+            elif req.gender_policy == GenderPolicy.FEMALE_ONLY:
+                if next_has_male or required_gender == Gender.MALE:
+                    continue
+                next_required = Gender.FEMALE
+            else:
+                next_required = required_gender
+
             chosen.append((player, req))
-            if dfs(idx + 1, remaining - 1, new_min, new_max, new_present, new_allowed):
+            if dfs(
+                idx + 1,
+                remaining - 1,
+                new_min,
+                new_max,
+                next_has_male,
+                next_has_female,
+                next_required,
+            ):
                 return True
             chosen.pop()
 
         dead_states.add(state)
         return False
 
-    if dfs(0, need, caller.skill_level, caller.skill_level, caller_bit, caller_allowed):
+    if dfs(
+        0,
+        need,
+        caller.skill_level,
+        caller.skill_level,
+        caller_has_male,
+        caller_has_female,
+        caller_required_gender,
+    ):
         return build_suggestion([caller_member, *chosen], caller_request, capacity)
     return None
 

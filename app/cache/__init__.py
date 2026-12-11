@@ -2,6 +2,7 @@ from app.cache.factory import (
     get_cache,
     get_cache_invalidator,
     get_cache_stats,
+    get_cache_stats_tuple,
     reset_cache,
 )
 from app.cache.null_cache import NullCache
@@ -13,5 +14,6 @@ __all__ = [
     "get_cache",
     "get_cache_invalidator",
     "get_cache_stats",
+    "get_cache_stats_tuple",
     "reset_cache",
 ]

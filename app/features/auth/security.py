@@ -1,10 +1,9 @@
-import os
 from threading import BoundedSemaphore, Lock
 
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 
-from app.config import load_settings
+from app.config import get_env_int
 
 # Cấu hình khuyến nghị của OWASP (19 MiB, 2 lượt, 1 luồng) tránh quá tải 4 vCPU.
 _password_hash = PasswordHash(
@@ -20,16 +19,8 @@ _semaphore_lock = Lock()
 _semaphores: dict[int, BoundedSemaphore] = {}
 
 
-def _resolve_hash_concurrency() -> int:
-    try:
-        return load_settings().auth_hash_concurrency
-    except ValueError:
-        raw = int(os.environ.get("AUTH_HASH_CONCURRENCY", "4"))
-        return max(1, raw)
-
-
 def _get_hash_semaphore() -> BoundedSemaphore:
-    limit = _resolve_hash_concurrency()
+    limit = get_env_int("AUTH_HASH_CONCURRENCY", 4, minimum=1)
     with _semaphore_lock:
         sem = _semaphores.get(limit)
         if sem is None:

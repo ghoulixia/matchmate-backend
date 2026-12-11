@@ -1,11 +1,10 @@
-import os
 import time
 from collections import OrderedDict
 from threading import Lock
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from app.config import load_settings
+from app.config import get_env_int, load_settings
 from app.db.session import create_session_factory, engine
 from app.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.domain.errors import DatabaseBusyError
@@ -22,14 +21,6 @@ _user_cache_lock = Lock()
 # Tách cache theo từng _session_factory để các test dùng DB tạm không đọc nhầm user.
 _user_caches: WeakKeyDictionary[Any, OrderedDict[int, tuple[float, User]]] = WeakKeyDictionary()
 _login_rate_limiter = LoginRateLimiter()
-
-
-def _resolve_user_cache_ttl() -> int:
-    try:
-        return load_settings().auth_user_cache_ttl_seconds
-    except ValueError:
-        raw = int(os.environ.get("AUTH_USER_CACHE_TTL_SECONDS", "60"))
-        return max(0, raw)
 
 
 def provide_registration_service() -> AuthService:
@@ -69,7 +60,7 @@ def provide_login_rate_limiter() -> LoginRateLimiter:
 
 
 def get_cached_authenticated_user(user_id: int) -> User | None:
-    if _resolve_user_cache_ttl() <= 0:
+    if get_env_int("AUTH_USER_CACHE_TTL_SECONDS", 60, minimum=0) <= 0:
         return None
     factory = _session_factory
     now = time.monotonic()
@@ -125,7 +116,8 @@ def lookup_authenticated_user(user_id: int) -> User | None:
 
     # Không cache user=None để token có sub không tồn tại luôn bị chặn 401 ngay.
     if user is not None:
-        _store_authenticated_user(factory, user, _resolve_user_cache_ttl())
+        ttl = get_env_int("AUTH_USER_CACHE_TTL_SECONDS", 60, minimum=0)
+        _store_authenticated_user(factory, user, ttl)
     return user
 
 

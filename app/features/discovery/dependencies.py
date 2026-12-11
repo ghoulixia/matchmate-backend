@@ -1,9 +1,7 @@
-import os
-
 from fastapi import Depends, Request
 
 from app.cache import get_cache
-from app.config import load_settings
+from app.config import get_env_int
 from app.db.session import create_session_factory, engine
 from app.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.domain.errors import DatabaseBusyError, DomainError
@@ -28,30 +26,19 @@ def provide_uow() -> SqlAlchemyUnitOfWork:
     )
 
 
-def _resolve_cache_ttls() -> tuple[int, int]:
-    try:
-        settings = load_settings()
-        return settings.cache_ttl_venues_seconds, settings.cache_ttl_sessions_seconds
-    except ValueError:
-        venues_ttl = max(0, int(os.environ.get("CACHE_TTL_VENUES_SECONDS", "300")))
-        sessions_ttl = max(0, int(os.environ.get("CACHE_TTL_SESSIONS_SECONDS", "15")))
-        return venues_ttl, sessions_ttl
-
-
 def provide_discovery_service(
     uow: SqlAlchemyUnitOfWork = Depends(provide_uow),
     clock: Clock = Depends(provide_clock),
     cache: CacheBackend = Depends(get_cache),
 ) -> DiscoveryService:
-    venues_ttl, sessions_ttl = _resolve_cache_ttls()
     return DiscoveryService(
         uow=uow,
         clock=clock,
         discovery_repo=SqlAlchemyDiscoveryRepository(uow),
         matching_repo=SqlAlchemyMatchingRepository(uow),
         cache=cache,
-        venues_ttl=venues_ttl,
-        sessions_ttl=sessions_ttl,
+        venues_ttl=get_env_int("CACHE_TTL_VENUES_SECONDS", 300, minimum=0),
+        sessions_ttl=get_env_int("CACHE_TTL_SESSIONS_SECONDS", 15, minimum=0),
     )
 
 
