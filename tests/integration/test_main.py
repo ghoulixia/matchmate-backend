@@ -34,6 +34,8 @@ def test_display_status_agrees_across_list_detail_and_participation(
                 decided_at=None if expected == "AVAILABLE" else now,
             )
         )
+        if expected not in ("AVAILABLE", "CANCELLED"):
+            game.accepted_count += 1
         db.flush()
         if expected == "STARTED":
             now = game.starts_at
@@ -42,6 +44,7 @@ def test_display_status_agrees_across_list_detail_and_participation(
         if expected == "CANCELLED":
             game.status = "CANCELLED"
             game.cancelled_at = game.starts_at - timedelta(minutes=1)
+            game.accepted_count = 0
             for part in db.scalars(
                 select(ParticipationModel).where(ParticipationModel.session_id == game.id)
             ):
@@ -106,8 +109,26 @@ def test_public_discovery_returns_full_dtos_and_level_names(client, game_data, a
 
 
 def test_matching_replace_group_create_approve_cancel(
-    client, auth_headers, game_data, db_session_factory
+    client, auth_headers, game_data, db_session_factory, monkeypatch
 ):
+    from app.features.sessions import session_router
+
+    invalidation_states = []
+
+    class CacheProbe:
+        def invalidate_sessions(self, district_code=None):
+            with db_session_factory() as db:
+                game = db.scalar(
+                    select(SessionModel).where(SessionModel.title == "Kèo từ nhóm matching")
+                )
+                invalidation_states.append(
+                    (district_code, None if game is None else (game.status, game.accepted_count))
+                )
+
+        def invalidate_venues(self):
+            pass
+
+    monkeypatch.setattr(session_router, "_cache_invalidator", CacheProbe())
     player, host = auth_headers(game_data["player"]), auth_headers(game_data["host"])
     payload = matching_payload(game_data["venue"])
     first = client.post("/matching/requests", json=payload, headers=player)
@@ -139,6 +160,9 @@ def test_matching_replace_group_create_approve_cancel(
         },
     )
     assert game.status_code == 201, game.text
+    with db_session_factory() as db:
+        assert db.get(SessionModel, game.json()["id"]).accepted_count == 1
+    assert invalidation_states == [(None, ("OPEN", 1))]
     pending = client.post("/participations", json={"session_id": game.json()["id"]}, headers=player)
     assert pending.status_code == 201, pending.text
     part_id = pending.json()["id"]
@@ -156,6 +180,9 @@ def test_matching_replace_group_create_approve_cancel(
     cancelled = client.delete(f"/sessions/{game.json()['id']}", headers=host)
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["accepted_count"] == 0
+    with db_session_factory() as db:
+        assert db.get(SessionModel, game.json()["id"]).accepted_count == 0
+    assert invalidation_states == [(None, ("OPEN", 1)), (None, ("CANCELLED", 0))]
     assert client.delete(f"/participations/{part_id}", headers=player).status_code == 200
 
 

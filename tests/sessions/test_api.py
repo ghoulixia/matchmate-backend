@@ -8,7 +8,24 @@ from app.features.sessions.participation_dependencies import provide_participati
 from app.main import app
 
 
-def test_actual_routes_with_jwt_and_full_response(client, auth_headers, game_data):
+def test_invalid_create_body_does_not_wait_for_database_write_lock(
+    client, auth_headers, game_data, db_engine
+):
+    with db_engine.connect() as blocker:
+        blocker.exec_driver_sql("BEGIN IMMEDIATE")
+        response = client.post(
+            "/sessions",
+            json={},
+            headers=auth_headers(game_data["host"]),
+        )
+        blocker.rollback()
+
+    assert response.status_code == 422
+
+
+def test_actual_routes_with_jwt_and_full_response(
+    client, auth_headers, game_data, db_session_factory
+):
     player = auth_headers(game_data["player"])
     host = auth_headers(game_data["host"])
     response = client.post(
@@ -49,9 +66,13 @@ def test_actual_routes_with_jwt_and_full_response(client, auth_headers, game_dat
     assert approved.status_code == 200, approved.text
     assert approved.json()["session"]["accepted_count"] == 2
     assert approved.json()["can_decide"] is False
+    with db_session_factory() as session:
+        assert session.get(SessionModel, game_data["first"]).accepted_count == 2
     withdrawn = client.delete(route, headers=player)
     assert withdrawn.status_code == 200 and withdrawn.json()["status"] == "CANCELLED"
     assert withdrawn.json()["session"]["remaining_capacity"] == 3
+    with db_session_factory() as session:
+        assert session.get(SessionModel, game_data["first"]).accepted_count == 1
     assert client.delete(route, headers=player).json() == withdrawn.json()
 
 

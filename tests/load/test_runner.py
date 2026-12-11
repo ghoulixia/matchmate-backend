@@ -61,6 +61,7 @@ def test_invariant_detector_catches_capacity(db_session_factory, db_engine, game
     with db_session_factory() as session:
         game = session.get(SessionModel, game_data["first"])
         game.play_type = "SINGLES"
+        game.accepted_count += 2
         for actor in ("player", "other"):
             session.add(
                 ParticipationModel(
@@ -106,7 +107,6 @@ def test_invariant_detector_catches_open_game_without_host(
 
 
 def test_runner_writes_summary_to_artifacts_not_docs(monkeypatch, tmp_path):
-    import importlib.util
     import sys
 
     from scripts import run_kaggle_load_test as runner
@@ -121,16 +121,16 @@ def test_runner_writes_summary_to_artifacts_not_docs(monkeypatch, tmp_path):
         "invariants": {"over_capacity": 0},
         "exit_code": 0,
     }
-    # find_spec không import locust; import thật sẽ vá gevent và làm treo các test sau.
-    if importlib.util.find_spec("locust") is None:
-        pytest.skip("cần requirements-load.txt")
+    # Test chỉ mock runner nên không cần cài locust.
+    monkeypatch.setattr(runner.importlib.util, "find_spec", lambda _name: object())
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["run", "--profile", "read", "--users", "10"])
     monkeypatch.setattr(runner, "run_case", lambda *args: fake)
 
     assert runner.main() == 0
 
-    summary = (tmp_path / "artifacts" / "summary.md").read_text()
+    summary = (tmp_path / "artifacts" / "summary.md").read_bytes().decode("utf-8")
+    assert "# Kết quả tải" in summary
     assert "| read | test | 10 | True | 6.5 | 11 | 14 | 34 |" in summary
     assert not (tmp_path / "docs").exists()
 
