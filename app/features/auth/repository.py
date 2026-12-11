@@ -1,4 +1,5 @@
 import sqlite3
+from collections.abc import Callable
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -27,8 +28,16 @@ def to_user(model: UserModel) -> User:
 
 
 class SqlAlchemyUserRepository:
-    def __init__(self, session: Session) -> None:
-        self.session = session
+    def __init__(self, session_provider: Session | Callable[[], Session]) -> None:
+        self._session_provider = (
+            (lambda: session_provider)
+            if isinstance(session_provider, Session)
+            else session_provider
+        )
+
+    @property
+    def session(self) -> Session:
+        return self._session_provider()
 
     def get_by_email(self, email: str) -> User | None:
         statement = select(UserModel).where(UserModel.email == email)

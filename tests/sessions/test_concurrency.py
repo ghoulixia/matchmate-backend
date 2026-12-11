@@ -1,4 +1,4 @@
-"""Các actor dùng connection riêng tới cùng SQLite file; kiểm lại invariant sau commit."""
+"""Concurrency tests use SQLite by default or PostgreSQL via POSTGRES_TEST_DATABASE_URL."""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -36,6 +36,50 @@ def run_pair(first, second):
         return [future.result(timeout=10) for future in futures]
 
 
+def assert_invariants(session_factory):
+    with session_factory() as session:
+        games = session.scalars(select(SessionModel)).all()
+        participations = session.scalars(select(ParticipationModel)).all()
+        games_by_id = {game.id: game for game in games}
+        accepted = [part for part in participations if part.status == "ACCEPTED"]
+
+        accepted_by_session = {}
+        for participation in accepted:
+            accepted_by_session[participation.session_id] = (
+                accepted_by_session.get(participation.session_id, 0) + 1
+            )
+
+        for game in games:
+            accepted_count = accepted_by_session.get(game.id, 0)
+            capacity = 2 if game.play_type == "SINGLES" else 4
+            assert accepted_count <= capacity
+            assert game.accepted_count == accepted_count
+
+            active = [
+                part
+                for part in participations
+                if part.session_id == game.id and part.status in ("PENDING", "ACCEPTED")
+            ]
+            if game.status == "CANCELLED":
+                assert not active
+            if game.status == "OPEN":
+                assert any(
+                    part.user_id == game.host_user_id and part.status == "ACCEPTED"
+                    for part in participations
+                )
+
+        for index, first in enumerate(accepted):
+            first_game = games_by_id[first.session_id]
+            for second in accepted[index + 1 :]:
+                if first.user_id != second.user_id:
+                    continue
+                second_game = games_by_id[second.session_id]
+                assert not (
+                    first_game.starts_at < second_game.ends_at
+                    and second_game.starts_at < first_game.ends_at
+                )
+
+
 def test_two_approvals_compete_for_last_place(service, make_service, game_data, db_session_factory):
     first = service.join(game_data["player"], game_data["first"])
     second = service.join(game_data["other"], game_data["first"])
@@ -57,6 +101,7 @@ def test_two_approvals_compete_for_last_place(service, make_service, game_data, 
             )
         )
         assert accepted == 2  # host và đúng một người thắng quyền ghi
+    assert_invariants(db_session_factory)
 
 
 def test_same_player_cannot_be_approved_into_overlapping_games(
@@ -92,6 +137,7 @@ def test_same_player_cannot_be_approved_into_overlapping_games(
             )
         ).all()
         assert sorted(statuses) == ["ACCEPTED", "PENDING"]
+    assert_invariants(db_session_factory)
 
 
 def test_approval_against_withdrawal(service, make_service, game_data, db_session_factory):
@@ -110,6 +156,7 @@ def test_approval_against_withdrawal(service, make_service, game_data, db_sessio
             )
         ).all()
         assert len(accepted) == 1
+    assert_invariants(db_session_factory)
 
 
 def test_approval_against_session_cancellation(
@@ -124,13 +171,12 @@ def test_approval_against_session_cancellation(
     def cancel():
         # Dùng luồng hủy thật, với connection riêng đối đầu thao tác duyệt.
         uow = SqlAlchemyUnitOfWork(db_session_factory, DatabaseBusyError)
-        with uow.write():
-            SessionService(
-                SqlAlchemySessionRepository(uow.session),
-                SqlAlchemyUserRepository(uow.session),
-                clock,
-            ).cancel(game_data["first"], game_data["host"])
-            uow.commit()
+        SessionService(
+            SqlAlchemySessionRepository(lambda: uow.session),
+            SqlAlchemyUserRepository(lambda: uow.session),
+            clock,
+            uow,
+        ).cancel(game_data["first"], game_data["host"])
 
     approved, cancelled = run_pair(
         lambda: make_service().decide(game_data["host"], pending.id, "APPROVE"),
@@ -145,6 +191,7 @@ def test_approval_against_session_cancellation(
             )
         ).all()
         assert statuses and set(statuses) == {"CANCELLED"}
+    assert_invariants(db_session_factory)
 
 
 def test_clock_is_read_after_waiting_for_writer_lock(
@@ -155,6 +202,9 @@ def test_clock_is_read_after_waiting_for_writer_lock(
     clock,
     monkeypatch,
 ):
+    if db_engine.dialect.name != "sqlite":
+        pytest.skip("This lock-wait test exercises SQLite's BEGIN IMMEDIATE behavior")
+
     contender = create_db_engine(str(db_engine.url), busy_timeout=1000)
     factory = create_session_factory(contender)
     began = Event()
@@ -210,6 +260,9 @@ def test_lock_timeout_never_enters_business_operation(
     clock,
     monkeypatch,
 ):
+    if db_engine.dialect.name != "sqlite":
+        pytest.skip("This lock-timeout test uses SQLite's database-wide write lock")
+
     contender = create_db_engine(str(db_engine.url), busy_timeout=20)
     factory = create_session_factory(contender)
 

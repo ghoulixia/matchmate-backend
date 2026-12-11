@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -11,6 +12,7 @@ from app.db.models import (
     UserModel,
     VenueModel,
 )
+from app.db.row_locking import lock_session_row, lock_user_rows
 from app.domain.enums import Gender, rank_to_skill, skill_to_rank
 from app.features.auth.contracts import User
 from app.features.sessions.participation_repository import SqlAlchemyParticipationRepository
@@ -18,8 +20,22 @@ from app.features.sessions.session_contracts import CreateSessionInput
 
 
 class SqlAlchemySessionRepository:
-    def __init__(self, session: Session) -> None:
-        self.session = session
+    def __init__(self, session_provider: Session | Callable[[], Session]) -> None:
+        self._session_provider = (
+            (lambda: session_provider)
+            if isinstance(session_provider, Session)
+            else session_provider
+        )
+
+    @property
+    def session(self) -> Session:
+        return self._session_provider()
+
+    def lock_users(self, user_ids: tuple[int, ...]) -> None:
+        lock_user_rows(self.session, user_ids)
+
+    def lock_session(self, session_id: int) -> None:
+        lock_session_row(self.session, session_id)
 
     def create_with_host(
         self,
@@ -46,6 +62,7 @@ class SqlAlchemySessionRepository:
             max_level=skill_to_rank(data.max_level),
             gender_policy=data.gender_policy,
             status="OPEN",
+            accepted_count=1,
             created_at=now,
         )
         self.session.add(model)
@@ -156,6 +173,7 @@ class SqlAlchemySessionRepository:
                 ParticipationModel.created_at.desc(),
                 ParticipationModel.id.desc(),
             )
+            .execution_options(populate_existing=True)
         )
 
         participation_fields = (
@@ -185,7 +203,7 @@ class SqlAlchemySessionRepository:
         self.session.execute(
             update(SessionModel)
             .where(SessionModel.id == session_id)
-            .values(status="CANCELLED", cancelled_at=now)
+            .values(status="CANCELLED", cancelled_at=now, accepted_count=0)
         )
 
         # Cùng Session với UPDATE kèo; caller commit cả hai bước một lần.

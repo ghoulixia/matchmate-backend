@@ -113,7 +113,9 @@ def test_approve_rechecks_profile_but_keeps_quote(service, game_data, db_session
 def test_reject_skips_capacity_and_eligibility(service, game_data, db_session_factory, clock):
     pending = service.join(game_data["player"], game_data["first"])
     with db_session_factory() as session:
-        session.get(SessionModel, game_data["first"]).play_type = "SINGLES"
+        game = session.get(SessionModel, game_data["first"])
+        game.play_type = "SINGLES"
+        game.accepted_count += 1
         session.get(UserModel, game_data["player"]).gender = "UNSPECIFIED"
         session.add(
             ParticipationModel(
@@ -191,6 +193,30 @@ def test_rejoin_creates_new_history_record(service, game_data):
     service.withdraw(game_data["player"], first.id)
     second = service.join(game_data["player"], game_data["first"])
     assert first.id != second.id and second.status == "PENDING"
+
+
+def test_cache_invalidation_follows_committed_decide_and_withdraw(
+    make_service, game_data, db_session_factory
+):
+    observed_counts = []
+
+    class CacheProbe:
+        def invalidate_sessions(self, district_code=None):
+            with db_session_factory() as session:
+                game = session.get(SessionModel, game_data["first"])
+                observed_counts.append((district_code, game.accepted_count))
+
+        def invalidate_venues(self):
+            pass
+
+    service = make_service(cache_invalidator=CacheProbe())
+    pending = service.join(game_data["player"], game_data["first"])
+    assert observed_counts == []
+
+    service.decide(game_data["host"], pending.id, "APPROVE")
+    service.withdraw(game_data["player"], pending.id)
+
+    assert observed_counts == [(None, 2), (None, 1)]
 
 
 def test_approve_rejects_newly_incomplete_profile(service, game_data, db_session_factory):

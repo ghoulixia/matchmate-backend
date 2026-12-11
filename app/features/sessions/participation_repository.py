@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import ParticipationModel, SessionModel, UserModel, VenueModel
+from app.db.row_locking import lock_session_row, lock_user_rows
 from app.domain.entities import Participation, compute_display_status
 from app.domain.entities import Session as Game
 from app.domain.enums import (
@@ -34,6 +35,12 @@ class SqlAlchemyParticipationRepository:
     def __init__(self, session_provider: Callable[[], Session]) -> None:
         self._session_provider = session_provider
 
+    def lock_users(self, user_ids: tuple[int, ...]) -> None:
+        lock_user_rows(self._session_provider(), user_ids)
+
+    def lock_session(self, session_id: int) -> None:
+        lock_session_row(self._session_provider(), session_id)
+
     def get_user(self, user_id: int) -> User | None:
         return SqlAlchemyUserRepository(self._session_provider()).get_by_id(user_id)
 
@@ -46,6 +53,28 @@ class SqlAlchemyParticipationRepository:
                 ParticipationModel.status == "ACCEPTED",
             )
         )
+
+    def increment_accepted_count(self, session_id: int, capacity: int) -> bool:
+        result = self._session_provider().execute(
+            update(SessionModel)
+            .where(
+                SessionModel.id == session_id,
+                SessionModel.accepted_count < capacity,
+            )
+            .values(accepted_count=SessionModel.accepted_count + 1)
+        )
+        return result.rowcount == 1
+
+    def decrement_accepted_count(self, session_id: int) -> bool:
+        result = self._session_provider().execute(
+            update(SessionModel)
+            .where(
+                SessionModel.id == session_id,
+                SessionModel.accepted_count > 0,
+            )
+            .values(accepted_count=SessionModel.accepted_count - 1)
+        )
+        return result.rowcount == 1
 
     def has_active(self, user_id: int, session_id: int) -> bool:
         return self._session_provider().scalar(
@@ -74,11 +103,19 @@ class SqlAlchemyParticipationRepository:
         return self._session_provider().scalar(statement) is not None
 
     def get_by_id(self, participation_id: int) -> Participation | None:
-        model = self._session_provider().get(ParticipationModel, participation_id)
+        model = self._session_provider().scalar(
+            select(ParticipationModel)
+            .where(ParticipationModel.id == participation_id)
+            .execution_options(populate_existing=True)
+        )
         return to_participation(model) if model is not None else None
 
     def get_session(self, session_id: int) -> Game | None:
-        model = self._session_provider().get(SessionModel, session_id)
+        model = self._session_provider().scalar(
+            select(SessionModel)
+            .where(SessionModel.id == session_id)
+            .execution_options(populate_existing=True)
+        )
         if model is None:
             return None
         return Game(
