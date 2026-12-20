@@ -151,6 +151,28 @@ def test_redis_failure_falls_back_to_database(
     assert venues_res.status_code == 200 and sessions_res.status_code == 200
 
 
+def test_redis_circuit_breaker_short_circuits_after_failure() -> None:
+    calls = 0
+
+    class FailingClient:
+        def get(self, _key: str):
+            nonlocal calls
+            calls += 1
+            raise ConnectionError("redis down")
+
+        def set(self, _key: str, _value: str, ex: int | None = None):
+            nonlocal calls
+            calls += 1
+            raise ConnectionError("redis down")
+
+    cache = RedisCache(FailingClient(), cooldown_seconds=30.0)
+    assert cache.get_version("venues") == 0
+    assert cache.get("k1") is None
+    cache.set("k1", "v1", 60)
+    # Chỉ gọi mạng 1 lần đầu tiên; các lệnh sau trong cooldown bỏ qua ngay không chờ timeout.
+    assert calls == 1
+
+
 def test_metrics_endpoint_reports_cache_hits_and_misses(
     client,
     game_data,
