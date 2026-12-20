@@ -1,14 +1,52 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-matchmate}
+      POSTGRES_USER: ${POSTGRES_USER:-matchmate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-matchmate}
+    volumes:
+      - matchmate_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U ${POSTGRES_USER:-matchmate} -d ${POSTGRES_DB:-matchmate}
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      DATABASE_URL: sqlite:////app/data/matchmate.db
+      # Sau khi ghép nhánh PostgreSQL (Thành viên 1), có thể chạy kèm compose.postgres.yaml
+      # hoặc đặt DATABASE_URL=postgresql+psycopg://matchmate:matchmate@postgres:5432/matchmate.
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/matchmate.db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-4}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Run python -m scripts.init_env first}
       JWT_ALGORITHM: HS256
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
       SQLITE_BUSY_TIMEOUT_MS: ${SQLITE_BUSY_TIMEOUT_MS:-5000}
+      AUTH_HASH_CONCURRENCY: ${AUTH_HASH_CONCURRENCY:-4}
+      CACHE_TTL_VENUES_SECONDS: ${CACHE_TTL_VENUES_SECONDS:-300}
+      CACHE_TTL_SESSIONS_SECONDS: ${CACHE_TTL_SESSIONS_SECONDS:-15}
+      LOGIN_RATE_LIMIT_PER_MIN: ${LOGIN_RATE_LIMIT_PER_MIN:-30}
     volumes:
       - matchmate_data:/app/data
     healthcheck:
@@ -24,3 +62,4 @@ services:
 
 volumes:
   matchmate_data:
+  matchmate_postgres:
