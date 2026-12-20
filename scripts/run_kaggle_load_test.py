@@ -1,4 +1,4 @@
-"""Runner một máy, một worker, DB tạm mới cho từng lượt read/lifecycle."""
+"""Runner kiểm thử tải trên Kaggle CPU (hỗ trợ cả chế độ Pha 1 và Pha 2)."""
 
 import argparse
 import csv
@@ -323,9 +323,98 @@ def check_invariants(engine):
         }
 
 
-def run_case(profile, users, output, seed, *, sessions_count=None):
+def infer_db_backend(database_url: str) -> str:
+    if database_url.startswith("sqlite"):
+        return "sqlite"
+    if database_url.startswith("postgresql"):
+        return "postgresql"
+    return "other"
+
+
+def resolve_runtime_config(
+    mode: str,
+    *,
+    workers: int | None = None,
+    database_url: str | None = None,
+    redis_url: str | None = None,
+) -> tuple[int, str | None, str]:
+    """Xác định số worker, DATABASE_URL và REDIS_URL theo chế độ đo."""
+    if mode not in ("phase1", "phase2"):
+        raise ValueError(f"mode không hợp lệ: {mode}")
+
+    default_workers = 1 if mode == "phase1" else 4
+    resolved_workers = workers if workers is not None else default_workers
+    if resolved_workers <= 0:
+        raise ValueError("workers phải lớn hơn 0")
+
+    if mode == "phase1":
+        return resolved_workers, database_url, ""
+
+    resolved_db = (
+        database_url if database_url is not None else os.getenv("DATABASE_URL", "").strip()
+    )
+    if not resolved_db:
+        raise ValueError(
+            "Chế độ phase2 cần DATABASE_URL (ví dụ postgresql+psycopg://...) qua --database-url "
+            "hoặc biến môi trường DATABASE_URL."
+        )
+    resolved_redis = redis_url if redis_url is not None else os.getenv("REDIS_URL", "").strip()
+    return resolved_workers, resolved_db, resolved_redis
+
+
+def reset_database(engine) -> None:
+    """Xóa và tạo lại toàn bộ bảng để mỗi lượt đo PostgreSQL bắt đầu sạch."""
+    from app.db.base import Base
+
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+
+
+def flush_redis(redis_url: str) -> bool:
+    """Xóa sạch Redis DB trước mỗi lượt đo để tránh nhiễu cache từ lượt trước."""
+    if not redis_url:
+        return False
+    import redis  # type: ignore[import-not-found]
+
+    client = redis.Redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
+    try:
+        client.flushdb()
+        return True
+    finally:
+        client.close()
+
+
+def fetch_metrics_snapshot(base_url: str) -> dict | None:
+    """Đọc /metrics trước khi tắt server; bỏ qua nếu bản Pha 1 chưa có endpoint này."""
+    try:
+        with urlopen(base_url + "/metrics", timeout=2) as response:
+            if response.status == 200:
+                return json.loads(response.read().decode("utf-8"))
+    except (URLError, TimeoutError, ValueError):
+        return None
+    return None
+
+
+def run_case(
+    profile,
+    users,
+    output,
+    seed,
+    *,
+    sessions_count=None,
+    mode="phase1",
+    workers=None,
+    database_url=None,
+    redis_url=None,
+):
     from app.db.session import create_db_engine
 
+    resolved_workers, configured_db_url, resolved_redis_url = resolve_runtime_config(
+        mode,
+        workers=workers,
+        database_url=database_url,
+        redis_url=redis_url,
+    )
     resolved_sessions = (
         sessions_count
         if sessions_count is not None
@@ -335,8 +424,13 @@ def run_case(profile, users, output, seed, *, sessions_count=None):
     now = datetime.now(timezone.utc)
     with tempfile.TemporaryDirectory(prefix="matchmate-load-") as temporary:
         temporary = Path(temporary)
-        database_url = f"sqlite:///{temporary / 'load.db'}"
-        engine = create_db_engine(database_url)
+        active_db_url = configured_db_url or f"sqlite:///{temporary / 'load.db'}"
+        db_backend = infer_db_backend(active_db_url)
+        engine = create_db_engine(active_db_url)
+        if db_backend != "sqlite":
+            reset_database(engine)
+        if resolved_redis_url:
+            flush_redis(resolved_redis_url)
         manifest = prepare_dataset(
             engine,
             users,
@@ -355,7 +449,10 @@ def run_case(profile, users, output, seed, *, sessions_count=None):
             port = listener.getsockname()[1]
         base_url = f"http://127.0.0.1:{port}"
         env = os.environ | {
-            "DATABASE_URL": database_url,
+            "DATABASE_URL": active_db_url,
+            "REDIS_URL": resolved_redis_url,
+            "UVICORN_WORKERS": str(resolved_workers),
+            "LOGIN_RATE_LIMIT_PER_MIN": os.environ.get("LOGIN_RATE_LIMIT_PER_MIN", "0"),
             "JWT_SECRET_KEY": secrets.token_urlsafe(48),
             "MM_LOAD_MANIFEST": str(manifest_path),
             "MM_LOAD_TIMING": str(timing_path),
@@ -363,6 +460,7 @@ def run_case(profile, users, output, seed, *, sessions_count=None):
             "MM_LOAD_SEED": str(seed),
         }
         workload, user_class = PROFILE_CONFIG[profile]
+        runtime_metrics = None
         with prefix.with_suffix(".log").open("w") as log:
             server = subprocess.Popen(
                 [
@@ -375,7 +473,7 @@ def run_case(profile, users, output, seed, *, sessions_count=None):
                     "--port",
                     str(port),
                     "--workers",
-                    "1",
+                    str(resolved_workers),
                     "--no-access-log",
                 ],
                 env=env,
@@ -384,7 +482,7 @@ def run_case(profile, users, output, seed, *, sessions_count=None):
             )
             exit_code = 124
             try:
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + 20
                 while True:
                     try:
                         with urlopen(base_url + "/health", timeout=1) as response:
@@ -422,6 +520,7 @@ def run_case(profile, users, output, seed, *, sessions_count=None):
                     timeout=220,
                 )
                 exit_code = result.returncode
+                runtime_metrics = fetch_metrics_snapshot(base_url)
             except subprocess.TimeoutExpired:
                 pass  # metadata giữ exit_code=124 và không công nhận cửa sổ đo chưa hoàn tất
             finally:
@@ -446,12 +545,16 @@ def run_case(profile, users, output, seed, *, sessions_count=None):
             else (users + CONTENTION_SESSIONS if profile == "contention" else users)
         )
         metadata.update(
+            mode=mode,
             profile=profile,
             virtual_users=users,
             actor_accounts=actor_accounts,
             sessions_count=resolved_sessions,
             spawn_rate=SPAWN_RATES.get(users, max(1, users // 10)),
-            workers=1,
+            workers=resolved_workers,
+            db_backend=db_backend,
+            cache_enabled=bool(resolved_redis_url),
+            runtime_metrics=runtime_metrics,
             exit_code=exit_code,
             sqlite_busy_timeout_ms=int(env.get("SQLITE_BUSY_TIMEOUT_MS", "5000")),
             commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -517,7 +620,11 @@ def main():
         "--users", type=int, nargs="+", choices=(10, 50, 100, 200), default=[10, 50, 100]
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--mode", choices=("phase1", "phase2"), default="phase1")
+    parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--sessions-count", type=int, default=None)
+    parser.add_argument("--database-url", type=str, default=None)
+    parser.add_argument("--redis-url", type=str, default=None)
     args = parser.parse_args()
     from app.main import app
 
@@ -534,11 +641,18 @@ def main():
     output = Path("artifacts").resolve()
     output.mkdir(exist_ok=True)
     profiles = resolve_profiles(args.profile)
+    use_extra_kwargs = (
+        args.mode != "phase1"
+        or args.sessions_count is not None
+        or args.workers is not None
+        or args.database_url is not None
+        or args.redis_url is not None
+    )
     results = []
     for profile in profiles:
         for users in args.users:
-            print(f"Chạy {profile}: {users} virtual users", flush=True)
-            if args.sessions_count is None:
+            print(f"Chạy {profile} ({args.mode}): {users} virtual users", flush=True)
+            if not use_extra_kwargs:
                 results.append(run_case(profile, users, output, args.seed))
             else:
                 results.append(
@@ -548,6 +662,10 @@ def main():
                         output,
                         args.seed,
                         sessions_count=args.sessions_count,
+                        mode=args.mode,
+                        workers=args.workers,
+                        database_url=args.database_url,
+                        redis_url=args.redis_url,
                     )
                 )
     rows = [

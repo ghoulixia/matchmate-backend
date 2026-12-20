@@ -15,9 +15,13 @@ from scripts.run_kaggle_load_test import (
     CONTENTION_SESSIONS,
     MATCHING_POOL_SIZE,
     check_invariants,
+    flush_redis,
+    infer_db_backend,
     missing_routes,
     prepare_dataset,
+    reset_database,
     resolve_profiles,
+    resolve_runtime_config,
 )
 from scripts.seed_load_data import TEST_PASSWORD, check_target_db
 
@@ -195,3 +199,36 @@ def test_resolve_profiles():
         "matching",
     )
     assert resolve_profiles("contention") == ("contention",)
+
+
+def test_runtime_config_and_db_backend_resolution(monkeypatch):
+    assert infer_db_backend("sqlite:///./load.db") == "sqlite"
+    assert infer_db_backend("postgresql+psycopg://u:p@127.0.0.1:5432/db") == "postgresql"
+
+    workers, db_url, redis_url = resolve_runtime_config("phase1")
+    assert (workers, db_url, redis_url) == (1, None, "")
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    with pytest.raises(ValueError):
+        resolve_runtime_config("phase2")
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://matchmate:matchmate@127.0.0.1/db")
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+    workers, db_url, redis_url = resolve_runtime_config("phase2")
+    assert workers == 4
+    assert db_url.startswith("postgresql+psycopg://")
+    assert redis_url == "redis://127.0.0.1:6379/0"
+
+    assert flush_redis("") is False
+
+
+def test_reset_database_clears_existing_rows(db_engine):
+    now = datetime(2030, 11, 1, tzinfo=timezone.utc)
+    prepare_dataset(db_engine, 10, now)
+    with db_engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(SessionModel)) == 30
+
+    reset_database(db_engine)
+    with db_engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(SessionModel)) == 0

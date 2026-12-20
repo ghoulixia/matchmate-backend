@@ -7,3 +7,5 @@ SQLAlchemy
 psycopg[binary]
 PyJWT
 python-dotenv
+psycopg[binary]
+redis
