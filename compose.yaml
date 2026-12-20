@@ -34,9 +34,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      # Sau khi ghép nhánh PostgreSQL (Thành viên 1), có thể chạy kèm compose.postgres.yaml
-      # hoặc đặt DATABASE_URL=postgresql+psycopg://matchmate:matchmate@postgres:5432/matchmate.
-      DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/matchmate.db}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://matchmate:matchmate@postgres:5432/matchmate}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       UVICORN_WORKERS: ${UVICORN_WORKERS:-4}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Run python -m scripts.init_env first}

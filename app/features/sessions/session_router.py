@@ -4,10 +4,11 @@ from fastapi import APIRouter, Depends, Path, Request, status
 from fastapi.security import HTTPBearer
 
 from app.api.schemas import ErrorResponse
+from app.cache import get_cache_invalidator
 from app.db.session import create_session_factory, engine
 from app.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.domain.errors import DatabaseBusyError
-from app.domain.ports import NullCacheInvalidator
+from app.domain.ports import CacheInvalidator
 from app.domain.time_rules import SystemClock
 from app.features.auth.repository import SqlAlchemyUserRepository
 from app.features.sessions.session_repository import SqlAlchemySessionRepository
@@ -17,7 +18,7 @@ from app.features.sessions.session_service import SessionService
 router = APIRouter(tags=["Sessions"])
 _bearer = HTTPBearer(auto_error=False)
 _session_factory = create_session_factory(engine)
-_cache_invalidator = NullCacheInvalidator()
+_cache_invalidator: CacheInvalidator | None = None
 
 
 def _provide_session_service() -> SessionService:
@@ -34,7 +35,9 @@ def _provide_session_service() -> SessionService:
         users=SqlAlchemyUserRepository(session_provider),
         clock=SystemClock(),
         uow=uow,
-        cache_invalidator=_cache_invalidator,
+        cache_invalidator=(
+            _cache_invalidator if _cache_invalidator is not None else get_cache_invalidator()
+        ),
     )
 
 

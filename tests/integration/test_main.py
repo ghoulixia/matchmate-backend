@@ -338,3 +338,55 @@ def test_out_of_range_datetime_returns_422(client):
     )
 
     assert response.status_code == 422
+
+
+def test_session_and_participation_writes_invalidate_cache_via_factory(
+    client, auth_headers, game_data, monkeypatch
+):
+    from app.features.sessions import participation_dependencies, session_router
+
+    invalidations: list[str | None] = []
+
+    class ProbeInvalidator:
+        def invalidate_sessions(self, district_code=None):
+            invalidations.append(district_code)
+
+        def invalidate_venues(self):
+            pass
+
+    probe = ProbeInvalidator()
+    monkeypatch.setattr(session_router, "get_cache_invalidator", lambda: probe)
+    monkeypatch.setattr(participation_dependencies, "get_cache_invalidator", lambda: probe)
+
+    host = auth_headers(game_data["host"])
+    player = auth_headers(game_data["player"])
+    payload = matching_payload(game_data["venue"])
+
+    created = client.post(
+        "/sessions",
+        headers=host,
+        json={
+            "venue_id": payload["venue_id"],
+            "title": "Kèo kiểm cache invalidation",
+            "starts_at": payload["starts_at"],
+            "ends_at": payload["ends_at"],
+            "play_type": "SINGLES",
+            "fee_male_vnd": 60000,
+            "fee_female_vnd": 40000,
+            "min_level": "TB_MINUS",
+            "max_level": "TB_PLUS",
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    assert len(invalidations) == 1
+
+    joined = client.post("/participations", headers=player, json={"session_id": session_id})
+    assert joined.status_code == 201, joined.text
+    approved = client.post(
+        f"/participations/{joined.json()['id']}/decision",
+        headers=host,
+        json={"decision": "APPROVE"},
+    )
+    assert approved.status_code == 200, approved.text
+    assert len(invalidations) == 2
