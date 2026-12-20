@@ -6,3 +6,5 @@ pwdlib[argon2]
 SQLAlchemy
 PyJWT
 python-dotenv
+psycopg[binary]
+redis
