@@ -29,6 +29,21 @@ from app.features.sessions.participation_contracts import (
 from app.features.sessions.participation_mapper import to_participation_record
 
 
+def _is_duplicate_active_participation_error(error: IntegrityError) -> bool:
+    orig = error.orig
+    if (
+        getattr(orig, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+        and str(orig)
+        == "UNIQUE constraint failed: participations.user_id, participations.session_id"
+    ):
+        return True
+    if getattr(orig, "sqlstate", None) == "23505":
+        diag = getattr(orig, "diag", None)
+        constraint = getattr(diag, "constraint_name", None) or ""
+        return constraint == "uq_participations_active" or "uq_participations_active" in str(orig)
+    return False
+
+
 class SqlAlchemyParticipationRepository:
     """Các query dùng Session của UoW hiện tại, không mở connection riêng."""
 
@@ -153,11 +168,7 @@ class SqlAlchemyParticipationRepository:
             session.flush()
         except IntegrityError as error:
             # Chỉ unique đúng hai cột này là trùng lượt; FK/CHECK vẫn là lỗi kỹ thuật.
-            if getattr(
-                error.orig, "sqlite_errorcode", None
-            ) == sqlite3.SQLITE_CONSTRAINT_UNIQUE and str(error.orig) == (
-                "UNIQUE constraint failed: participations.user_id, participations.session_id"
-            ):
+            if _is_duplicate_active_participation_error(error):
                 raise DomainError(
                     "PARTICIPATION_ALREADY_EXISTS", "Đã có lượt tham gia đang hoạt động"
                 ) from error
