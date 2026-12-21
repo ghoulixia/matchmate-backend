@@ -6,7 +6,13 @@ from typing import Literal
 from app.domain.entities import Session
 from app.domain.enums import Gender, GenderPolicy, ParticipationStatus, SessionStatus, skill_to_rank
 from app.domain.errors import DomainError
-from app.domain.ports import Clock, MatchingRequestWriter, UnitOfWork
+from app.domain.ports import (
+    CacheInvalidator,
+    Clock,
+    MatchingRequestWriter,
+    NullCacheInvalidator,
+    UnitOfWork,
+)
 from app.features.auth.contracts import User
 from app.features.sessions.participation_contracts import (
     CreateParticipationInput,
@@ -22,15 +28,18 @@ class ParticipationService:
         uow: UnitOfWork,
         matching_writer: MatchingRequestWriter,
         clock: Clock,
+        cache_invalidator: CacheInvalidator = NullCacheInvalidator(),
     ) -> None:
         self.repository = repository
         self.uow = uow
         self.matching_writer = matching_writer
         self.clock = clock
+        self.cache_invalidator = cache_invalidator
 
     def join(self, actor_user_id: int, session_id: int) -> ParticipationDetail:
         with self.uow.write():
-            # BEGIN IMMEDIATE đã thành công. Không dùng thời gian cũ trước khi chờ khóa.
+            self.repository.lock_users((actor_user_id,))
+            self.repository.lock_session(session_id)
             now = self.clock.now()
             game = self._session(session_id)
             self._require_open(game, now)
@@ -61,6 +70,11 @@ class ParticipationService:
         if decision not in ("APPROVE", "REJECT"):
             raise DomainError("VALIDATION_ERROR", "Quyết định phải là APPROVE hoặc REJECT")
         with self.uow.write():
+            part = self.repository.get_by_id(participation_id)
+            if part is None:
+                raise DomainError("PARTICIPATION_NOT_FOUND", "Không tìm thấy lượt tham gia")
+            self.repository.lock_users((actor_user_id, part.user_id))
+            self.repository.lock_session(part.session_id)
             now = self.clock.now()
             part = self.repository.get_by_id(participation_id)
             if part is None:
@@ -78,6 +92,8 @@ class ParticipationService:
                 self._require_capacity(game)
                 if self.repository.has_overlap(part.user_id, game.starts_at, game.ends_at):
                     raise DomainError("TIME_CONFLICT", "Người chơi đã có lịch chồng giờ")
+                if not self.repository.increment_accepted_count(game.id, game.capacity):
+                    raise DomainError("SESSION_FULL", "Kèo không còn chỗ để xác nhận")
                 target = ParticipationStatus.ACCEPTED
             else:
                 # Từ chối không phụ thuộc chỗ còn lại hay điều kiện tuyển người.
@@ -91,10 +107,18 @@ class ParticipationService:
                     game.ends_at,
                     now,
                 )
-            return self._finish(part.id, actor_user_id, now)
+            detail = self._finish(part.id, actor_user_id, now)
+
+        self.cache_invalidator.invalidate_sessions()
+        return detail
 
     def withdraw(self, actor_user_id: int, participation_id: int) -> ParticipationDetail:
         with self.uow.write():
+            part = self.repository.get_by_id(participation_id)
+            if part is None:
+                raise DomainError("PARTICIPATION_NOT_FOUND", "Không tìm thấy lượt tham gia")
+            self.repository.lock_users((actor_user_id, part.user_id))
+            self.repository.lock_session(part.session_id)
             now = self.clock.now()
             part = self.repository.get_by_id(participation_id)
             if part is None:
@@ -107,13 +131,22 @@ class ParticipationService:
 
             # DELETE lặp trả bản cũ trước kiểm giờ; không đổi timestamp lần hai.
             if part.status == ParticipationStatus.CANCELLED:
-                return self._finish(part.id, actor_user_id, now)
-            if part.status not in (ParticipationStatus.PENDING, ParticipationStatus.ACCEPTED):
-                raise DomainError("INVALID_STATE", "Lượt này không thể rút")
-            self._require_open(game, now)
-            self.repository.set_status(part.id, ParticipationStatus.CANCELLED, now)
-            # Matching đã đóng không mở lại khi người chơi rút lượt.
-            return self._finish(part.id, actor_user_id, now)
+                detail = self._finish(part.id, actor_user_id, now)
+            else:
+                if part.status not in (ParticipationStatus.PENDING, ParticipationStatus.ACCEPTED):
+                    raise DomainError("INVALID_STATE", "Lượt này không thể rút")
+                self._require_open(game, now)
+                self.repository.set_status(part.id, ParticipationStatus.CANCELLED, now)
+                if (
+                    part.status == ParticipationStatus.ACCEPTED
+                    and not self.repository.decrement_accepted_count(game.id)
+                ):
+                    raise RuntimeError("Session accepted_count is inconsistent")
+                # Matching đã đóng không mở lại khi người chơi rút lượt.
+                detail = self._finish(part.id, actor_user_id, now)
+
+        self.cache_invalidator.invalidate_sessions()
+        return detail
 
     def _session(self, session_id: int) -> Session:
         game = self.repository.get_session(session_id)

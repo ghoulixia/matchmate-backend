@@ -30,11 +30,11 @@ Ba tầng: router (API), service (nghiệp vụ), repository (truy cập dữ li
 
 `app/db/unit_of_work.py` quản lý transaction cho service:
 
-- Thao tác ghi mở bằng `BEGIN IMMEDIATE`, đọc đồng hồ sau khi có khóa. Các bước kiểm tra và ghi dùng chung một connection, commit một lần. Lỗi thì rollback.
+- SQLite dùng `BEGIN IMMEDIATE`; PostgreSQL dùng transaction thường và khóa hàng theo thứ tự `users` rồi `sessions`. Đọc đồng hồ sau khi lấy khóa. Các bước kiểm tra và ghi dùng chung một connection, commit một lần. Lỗi thì rollback.
 - Thao tác đọc mở bằng `BEGIN` để cả request nhìn cùng một snapshot.
 - SQLite chỉ có một writer. Chờ khóa quá `SQLITE_BUSY_TIMEOUT_MS` (mặc định 5000) thì trả `503 DATABASE_BUSY`.
 
-Đăng ký và tạo kèo mở transaction ghi ngay trong dependency, trước khi Pydantic kiểm body. Body sai vẫn không ghi gì, nhưng khi DB đang bận, client nhận 503 thay vì 422.
+Đăng ký vẫn mở transaction ghi trong dependency. Tạo kèo mở transaction bên trong service, sau khi Pydantic kiểm body, nên body sai trả `422` mà không lấy khóa ghi DB.
 
 Hai lịch chồng nhau khi `start_a < end_b` và `start_b < end_a`, nên hai lịch nối tiếp không bị coi là chồng.
 
@@ -50,7 +50,9 @@ erDiagram
     venues ||--o{ matching_requests : "venue_id"
 ```
 
-Năm bảng: `users`, `venues`, `sessions`, `participations`, `matching_requests`. Cột đầy đủ ở `app/db/models.py`. Giờ lưu UTC dạng TEXT. Số chỗ của kèo không có cột riêng, được đếm từ các lượt `ACCEPTED`.
+Năm bảng: `users`, `venues`, `sessions`, `participations`, `matching_requests`. Cột đầy đủ ở `app/db/models.py`. Giờ lưu UTC dạng TEXT. Sức chứa suy từ `play_type`; số người `ACCEPTED` hiện được đếm từ các lượt tham gia.
+
+Pha 2 bổ sung `sessions.accepted_count` làm bộ đếm denormalized. Các luồng ghi phải duy trì cột này nguyên tử trong cùng transaction trước khi luồng discovery dùng nó thay truy vấn đếm.
 
 Ràng buộc do DB giữ:
 

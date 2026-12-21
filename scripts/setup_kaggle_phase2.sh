@@ -31,6 +31,7 @@ SQL
 if ! su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${PG_DB}'\"" | grep -q 1; then
   su - postgres -c "createdb -O ${PG_USER} ${PG_DB}"
 fi
+su - postgres -c "psql -v ON_ERROR_STOP=1 -d ${PG_DB} -c \"ALTER SCHEMA public OWNER TO ${PG_USER};\""
 
 echo "=== 4. Cấu hình giới hạn bộ nhớ Redis ==="
 redis-cli CONFIG SET maxmemory 256mb >/dev/null

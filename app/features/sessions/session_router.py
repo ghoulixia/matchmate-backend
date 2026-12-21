@@ -1,13 +1,14 @@
-from collections.abc import Iterator
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Request, status
 from fastapi.security import HTTPBearer
 
 from app.api.schemas import ErrorResponse
+from app.cache import get_cache_invalidator
 from app.db.session import create_session_factory, engine
 from app.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.domain.errors import DatabaseBusyError
+from app.domain.ports import CacheInvalidator
 from app.domain.time_rules import SystemClock
 from app.features.auth.repository import SqlAlchemyUserRepository
 from app.features.sessions.session_repository import SqlAlchemySessionRepository
@@ -17,35 +18,35 @@ from app.features.sessions.session_service import SessionService
 router = APIRouter(tags=["Sessions"])
 _bearer = HTTPBearer(auto_error=False)
 _session_factory = create_session_factory(engine)
+_cache_invalidator: CacheInvalidator | None = None
 
 
-def provide_create_session_service() -> Iterator[SessionService]:
+def _provide_session_service() -> SessionService:
     uow = SqlAlchemyUnitOfWork(
         session_factory=_session_factory,
         busy_error_factory=DatabaseBusyError,
     )
 
-    with uow.write():
-        yield SessionService(
-            sessions=SqlAlchemySessionRepository(uow.session),
-            users=SqlAlchemyUserRepository(uow.session),
-            clock=SystemClock(),
-        )
-        uow.commit()
+    def session_provider():
+        return uow.session
 
-
-def provide_read_session_service() -> Iterator[SessionService]:
-    uow = SqlAlchemyUnitOfWork(
-        session_factory=_session_factory,
-        busy_error_factory=DatabaseBusyError,
+    return SessionService(
+        sessions=SqlAlchemySessionRepository(session_provider),
+        users=SqlAlchemyUserRepository(session_provider),
+        clock=SystemClock(),
+        uow=uow,
+        cache_invalidator=(
+            _cache_invalidator if _cache_invalidator is not None else get_cache_invalidator()
+        ),
     )
 
-    with uow.read():
-        yield SessionService(
-            sessions=SqlAlchemySessionRepository(uow.session),
-            users=SqlAlchemyUserRepository(uow.session),
-            clock=SystemClock(),
-        )
+
+def provide_create_session_service() -> SessionService:
+    return _provide_session_service()
+
+
+def provide_read_session_service() -> SessionService:
+    return _provide_session_service()
 
 
 @router.post(
@@ -63,10 +64,7 @@ def provide_read_session_service() -> Iterator[SessionService]:
 def create_session(
     payload: CreateSessionRequest,
     request: Request,
-    service: SessionService = Depends(
-        provide_create_session_service,
-        scope="function",
-    ),
+    service: SessionService = Depends(provide_create_session_service),
 ) -> SessionDetail:
     session_id = service.create(
         data=payload.to_input(),
@@ -89,10 +87,7 @@ def create_session(
 def get_session_detail(
     session_id: Annotated[int, Path(gt=0, le=9223372036854775807)],
     request: Request,
-    service: SessionService = Depends(
-        provide_read_session_service,
-        scope="function",
-    ),
+    service: SessionService = Depends(provide_read_session_service),
 ) -> SessionDetail:
     return SessionDetail.model_validate(service.get_detail(session_id, request.state.principal.id))
 
@@ -114,9 +109,6 @@ def get_session_detail(
 def cancel_session(
     session_id: Annotated[int, Path(gt=0, le=9223372036854775807)],
     request: Request,
-    service: SessionService = Depends(
-        provide_create_session_service,
-        scope="function",
-    ),
+    service: SessionService = Depends(provide_create_session_service),
 ) -> SessionDetail:
     return SessionDetail.model_validate(service.cancel(session_id, request.state.principal.id))

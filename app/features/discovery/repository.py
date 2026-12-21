@@ -48,7 +48,10 @@ def to_venue_record(m: VenueModel) -> VenueRecord:
 
 def to_player_summary(m: UserModel) -> PlayerSummary:
     return PlayerSummary(
-        id=m.id, display_name=m.display_name, skill_level=m.skill_level, gender=m.gender
+        id=m.id,
+        display_name=m.display_name,
+        skill_level=m.skill_level,
+        gender=Gender(m.gender),
     )
 
 
@@ -59,13 +62,13 @@ def to_matching_record(m: MatchingRequestModel) -> MatchingRequestRecord:
         venue_id=m.venue_id,
         starts_at=m.starts_at,
         ends_at=m.ends_at,
-        play_type=m.play_type,
+        play_type=PlayType(m.play_type),
         proposed_fee_male_vnd=m.proposed_fee_male_vnd,
         proposed_fee_female_vnd=m.proposed_fee_female_vnd,
         budget_max_vnd=m.budget_max_vnd,
-        gender_policy=m.gender_policy,
-        status=m.status,
-        closed_reason=m.closed_reason,
+        gender_policy=GenderPolicy(m.gender_policy),
+        status=MatchingStatus(m.status),
+        closed_reason=CloseReason(m.closed_reason) if m.closed_reason is not None else None,
         created_at=m.created_at,
         closed_at=m.closed_at,
     )
@@ -78,7 +81,8 @@ def to_session_record(
     accepted_count: int,
     now: datetime,
 ) -> SessionRecord:
-    capacity = CAPACITY[PlayType(session_m.play_type)]
+    play_type = PlayType(session_m.play_type)
+    capacity = CAPACITY[play_type]
     remaining_capacity = capacity - accepted_count
     host = to_player_summary(host_m)
     venue = to_venue_record(venue_m)
@@ -101,7 +105,7 @@ def to_session_record(
         notes=session_m.notes,
         starts_at=session_m.starts_at,
         ends_at=session_m.ends_at,
-        play_type=session_m.play_type,
+        play_type=play_type,
         fee_male_vnd=session_m.fee_male_vnd,
         fee_female_vnd=session_m.fee_female_vnd,
         min_level=session_m.min_level,
@@ -156,15 +160,19 @@ class SqlAlchemyDiscoveryRepository:
             )
 
         host = aliased(UserModel)
-        accepted_count = (
-            select(func.count())
-            .where(
-                ParticipationModel.session_id == SessionModel.id,
-                ParticipationModel.status == "ACCEPTED",
+        # Dùng cột accepted_count phi chuẩn hóa khi đã có trên SessionModel.
+        if hasattr(SessionModel, "accepted_count"):
+            accepted_expr = SessionModel.accepted_count
+        else:
+            accepted_expr = (
+                select(func.count())
+                .where(
+                    ParticipationModel.session_id == SessionModel.id,
+                    ParticipationModel.status == "ACCEPTED",
+                )
+                .correlate(SessionModel)
+                .scalar_subquery()
             )
-            .correlate(SessionModel)
-            .scalar_subquery()
-        )
 
         capacity = case(
             (SessionModel.play_type == PlayType.SINGLES.value, CAPACITY[PlayType.SINGLES]),
@@ -175,7 +183,7 @@ class SqlAlchemyDiscoveryRepository:
                 SessionModel,
                 VenueModel,
                 host,
-                accepted_count.label("accepted_count"),
+                accepted_expr.label("accepted_count"),
             )
             .join(
                 VenueModel,
@@ -224,7 +232,6 @@ class SqlAlchemyDiscoveryRepository:
                 ]
             )
 
-        # Lọc theo giới tính
         if filter.gender is not None:
             if filter.gender == Gender.MALE:
                 conds.append(SessionModel.gender_policy.in_(["ANY", "MALE_ONLY"]))
@@ -233,7 +240,6 @@ class SqlAlchemyDiscoveryRepository:
             elif filter.gender == Gender.UNSPECIFIED:
                 conds.append(SessionModel.gender_policy == "ANY")
 
-        # Lọc theo mức phí tối đa
         if filter.max_fee_vnd is not None:
             if filter.gender == Gender.MALE:
                 conds.append(SessionModel.fee_male_vnd <= filter.max_fee_vnd)
@@ -247,11 +253,9 @@ class SqlAlchemyDiscoveryRepository:
                     ]
                 )
 
-        # Chỉ lấy kèo còn chỗ
         if filter.only_available:
-            conds.append(accepted_count < capacity)
+            conds.append(accepted_expr < capacity)
 
-        # Đếm tổng số kèo thỏa mãn toàn bộ điều kiện
         filtered = base.where(*conds).subquery()
 
         total = session.scalar(select(func.count()).select_from(filtered)) or 0
@@ -331,7 +335,7 @@ class SqlAlchemyMatchingRepository:
             venue_id=data.venue_id,
             starts_at=data.starts_at,
             ends_at=data.ends_at,
-            play_type=data.play_type,
+            play_type=data.play_type.value,
             proposed_fee_male_vnd=data.proposed_fee_male_vnd,
             proposed_fee_female_vnd=data.proposed_fee_female_vnd,
             budget_max_vnd=data.budget_max_vnd,
@@ -361,28 +365,55 @@ class SqlAlchemyMatchingRepository:
             .exists()
         )
 
-        rows = self._uow.session.execute(
+        conditions = [
+            MatchingRequestModel.status == "ACTIVE",
+            MatchingRequestModel.venue_id == matching_filter.venue_id,
+            MatchingRequestModel.play_type == matching_filter.play_type.value,
+            MatchingRequestModel.starts_at == matching_filter.starts_at,
+            MatchingRequestModel.ends_at == matching_filter.ends_at,
+            MatchingRequestModel.starts_at > matching_filter.now,
+            MatchingRequestModel.user_id != matching_filter.exclude_user_id,
+            UserModel.gender.in_((Gender.MALE.value, Gender.FEMALE.value)),
+            ~has_overlap,
+        ]
+
+        if matching_filter.caller_skill_level is not None:
+            conditions.append(UserModel.skill_level >= matching_filter.caller_skill_level - 2)
+            conditions.append(UserModel.skill_level <= matching_filter.caller_skill_level + 2)
+
+        if matching_filter.caller_gender_policy == GenderPolicy.MALE_ONLY:
+            conditions.append(UserModel.gender == Gender.MALE.value)
+        elif matching_filter.caller_gender_policy == GenderPolicy.FEMALE_ONLY:
+            conditions.append(UserModel.gender == Gender.FEMALE.value)
+
+        if matching_filter.caller_gender == Gender.MALE:
+            conditions.append(MatchingRequestModel.gender_policy.in_(("ANY", "MALE_ONLY")))
+        elif matching_filter.caller_gender == Gender.FEMALE:
+            conditions.append(MatchingRequestModel.gender_policy.in_(("ANY", "FEMALE_ONLY")))
+
+        if (
+            matching_filter.proposed_fee_male_vnd is not None
+            and matching_filter.proposed_fee_female_vnd is not None
+        ):
+            expected_fee = case(
+                (UserModel.gender == Gender.MALE.value, matching_filter.proposed_fee_male_vnd),
+                else_=matching_filter.proposed_fee_female_vnd,
+            )
+            conditions.append(MatchingRequestModel.budget_max_vnd >= expected_fee)
+
+        statement = (
             select(MatchingRequestModel, UserModel)
-            .join(
-                UserModel,
-                UserModel.id == MatchingRequestModel.user_id,
-            )
-            .where(
-                MatchingRequestModel.status == "ACTIVE",
-                MatchingRequestModel.venue_id == matching_filter.venue_id,
-                MatchingRequestModel.play_type == matching_filter.play_type,
-                MatchingRequestModel.starts_at == matching_filter.starts_at,
-                MatchingRequestModel.ends_at == matching_filter.ends_at,
-                MatchingRequestModel.starts_at > matching_filter.now,
-                MatchingRequestModel.user_id != matching_filter.exclude_user_id,
-                UserModel.gender.in_((Gender.MALE.value, Gender.FEMALE.value)),
-                ~has_overlap,
-            )
+            .join(UserModel, UserModel.id == MatchingRequestModel.user_id)
+            .where(*conditions)
             .order_by(
                 MatchingRequestModel.created_at,
                 MatchingRequestModel.id,
             )
-        ).all()
+        )
+        if matching_filter.max_candidates is not None:
+            statement = statement.limit(matching_filter.max_candidates)
+
+        rows = self._uow.session.execute(statement).all()
 
         return [
             MatchingCandidate(request=to_matching_record(r), player=to_player_summary(u))

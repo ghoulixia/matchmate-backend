@@ -1,4 +1,5 @@
 import sqlite3
+from collections.abc import Callable
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -26,9 +27,31 @@ def to_user(model: UserModel) -> User:
     )
 
 
+def _is_duplicate_email_error(exc: IntegrityError) -> bool:
+    orig = exc.orig
+    if (
+        getattr(orig, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+        and str(orig) == "UNIQUE constraint failed: users.email"
+    ):
+        return True
+
+    if getattr(orig, "sqlstate", None) == "23505":
+        diag = getattr(orig, "diag", None)
+        constraint = getattr(diag, "constraint_name", None) or ""
+        return "email" in constraint.lower() or "email" in str(orig).lower()
+
+    return False
+
+
 class SqlAlchemyUserRepository:
-    def __init__(self, session: Session) -> None:
-        self.session = session
+    def __init__(self, session_or_provider: Session | Callable[[], Session]) -> None:
+        self._session_or_provider = session_or_provider
+
+    @property
+    def session(self) -> Session:
+        if callable(self._session_or_provider):
+            return self._session_or_provider()
+        return self._session_or_provider
 
     def get_by_email(self, email: str) -> User | None:
         statement = select(UserModel).where(UserModel.email == email)
@@ -65,17 +88,13 @@ class SqlAlchemyUserRepository:
             updated_at=data.created_at,
         )
 
-        self.session.add(model)
+        session = self.session
+        session.add(model)
 
         try:
-            self.session.flush()
+            session.flush()
         except IntegrityError as exc:
-            is_duplicate_email = (
-                getattr(exc.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_UNIQUE
-                and str(exc.orig) == "UNIQUE constraint failed: users.email"
-            )
-
-            if is_duplicate_email:
+            if _is_duplicate_email_error(exc):
                 raise EmailAlreadyExistsError() from exc
             raise
 

@@ -34,6 +34,8 @@ def test_display_status_agrees_across_list_detail_and_participation(
                 decided_at=None if expected == "AVAILABLE" else now,
             )
         )
+        if expected not in ("AVAILABLE", "CANCELLED"):
+            game.accepted_count += 1
         db.flush()
         if expected == "STARTED":
             now = game.starts_at
@@ -42,6 +44,7 @@ def test_display_status_agrees_across_list_detail_and_participation(
         if expected == "CANCELLED":
             game.status = "CANCELLED"
             game.cancelled_at = game.starts_at - timedelta(minutes=1)
+            game.accepted_count = 0
             for part in db.scalars(
                 select(ParticipationModel).where(ParticipationModel.session_id == game.id)
             ):
@@ -106,8 +109,26 @@ def test_public_discovery_returns_full_dtos_and_level_names(client, game_data, a
 
 
 def test_matching_replace_group_create_approve_cancel(
-    client, auth_headers, game_data, db_session_factory
+    client, auth_headers, game_data, db_session_factory, monkeypatch
 ):
+    from app.features.sessions import session_router
+
+    invalidation_states = []
+
+    class CacheProbe:
+        def invalidate_sessions(self, district_code=None):
+            with db_session_factory() as db:
+                game = db.scalar(
+                    select(SessionModel).where(SessionModel.title == "Kèo từ nhóm matching")
+                )
+                invalidation_states.append(
+                    (district_code, None if game is None else (game.status, game.accepted_count))
+                )
+
+        def invalidate_venues(self):
+            pass
+
+    monkeypatch.setattr(session_router, "_cache_invalidator", CacheProbe())
     player, host = auth_headers(game_data["player"]), auth_headers(game_data["host"])
     payload = matching_payload(game_data["venue"])
     first = client.post("/matching/requests", json=payload, headers=player)
@@ -139,6 +160,9 @@ def test_matching_replace_group_create_approve_cancel(
         },
     )
     assert game.status_code == 201, game.text
+    with db_session_factory() as db:
+        assert db.get(SessionModel, game.json()["id"]).accepted_count == 1
+    assert invalidation_states == [(None, ("OPEN", 1))]
     pending = client.post("/participations", json={"session_id": game.json()["id"]}, headers=player)
     assert pending.status_code == 201, pending.text
     part_id = pending.json()["id"]
@@ -156,6 +180,9 @@ def test_matching_replace_group_create_approve_cancel(
     cancelled = client.delete(f"/sessions/{game.json()['id']}", headers=host)
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["accepted_count"] == 0
+    with db_session_factory() as db:
+        assert db.get(SessionModel, game.json()["id"]).accepted_count == 0
+    assert invalidation_states == [(None, ("OPEN", 1)), (None, ("CANCELLED", 0))]
     assert client.delete(f"/participations/{part_id}", headers=player).status_code == 200
 
 
@@ -311,3 +338,55 @@ def test_out_of_range_datetime_returns_422(client):
     )
 
     assert response.status_code == 422
+
+
+def test_session_and_participation_writes_invalidate_cache_via_factory(
+    client, auth_headers, game_data, monkeypatch
+):
+    from app.features.sessions import participation_dependencies, session_router
+
+    invalidations: list[str | None] = []
+
+    class ProbeInvalidator:
+        def invalidate_sessions(self, district_code=None):
+            invalidations.append(district_code)
+
+        def invalidate_venues(self):
+            pass
+
+    probe = ProbeInvalidator()
+    monkeypatch.setattr(session_router, "get_cache_invalidator", lambda: probe)
+    monkeypatch.setattr(participation_dependencies, "get_cache_invalidator", lambda: probe)
+
+    host = auth_headers(game_data["host"])
+    player = auth_headers(game_data["player"])
+    payload = matching_payload(game_data["venue"])
+
+    created = client.post(
+        "/sessions",
+        headers=host,
+        json={
+            "venue_id": payload["venue_id"],
+            "title": "Kèo kiểm cache invalidation",
+            "starts_at": payload["starts_at"],
+            "ends_at": payload["ends_at"],
+            "play_type": "SINGLES",
+            "fee_male_vnd": 60000,
+            "fee_female_vnd": 40000,
+            "min_level": "TB_MINUS",
+            "max_level": "TB_PLUS",
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    assert len(invalidations) == 1
+
+    joined = client.post("/participations", headers=player, json={"session_id": session_id})
+    assert joined.status_code == 201, joined.text
+    approved = client.post(
+        f"/participations/{joined.json()['id']}/decision",
+        headers=host,
+        json={"decision": "APPROVE"},
+    )
+    assert approved.status_code == 200, approved.text
+    assert len(invalidations) == 2

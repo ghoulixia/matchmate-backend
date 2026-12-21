@@ -115,6 +115,7 @@ def game_data(db_session_factory: sessionmaker[Session]) -> dict[str, int]:
                 max_level=10,
                 gender_policy="ANY",
                 status="OPEN",
+                accepted_count=1,
                 created_at=now,
             )
             for index in range(2)

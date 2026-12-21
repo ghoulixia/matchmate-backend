@@ -49,8 +49,8 @@ class SqlAlchemyUnitOfWork:
             self._committed = False
 
             try:
-                # BEGIN tường minh để cả thao tác đọc cũng có snapshot.
-                statement = "BEGIN IMMEDIATE" if write else "BEGIN"
+                dialect = session.get_bind().dialect.name
+                statement = "BEGIN IMMEDIATE" if write and dialect == "sqlite" else "BEGIN"
                 session.connection().exec_driver_sql(statement)
 
                 # Service chỉ đọc Clock sau khi BEGIN thành công.

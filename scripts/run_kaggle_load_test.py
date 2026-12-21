@@ -304,7 +304,7 @@ def check_invariants(engine):
         "over_capacity": """SELECT COUNT(*) FROM (
             SELECT s.id FROM sessions s JOIN participations p ON p.session_id=s.id
             WHERE p.status='ACCEPTED' GROUP BY s.id,s.play_type
-            HAVING COUNT(*) > CASE s.play_type WHEN 'SINGLES' THEN 2 ELSE 4 END)""",
+            HAVING COUNT(*) > CASE s.play_type WHEN 'SINGLES' THEN 2 ELSE 4 END) AS over_cap""",
         "accepted_overlap": """SELECT COUNT(*) FROM participations p
             JOIN participations q ON p.user_id=q.user_id AND p.id<q.id
             JOIN sessions s ON s.id=p.session_id JOIN sessions t ON t.id=q.session_id
@@ -691,7 +691,7 @@ def main():
             f"{stats.get('95%', 'n/a')} | {stats.get('99%', 'n/a')} | "
             f"{' | '.join(map(str, error_counts))} | {item['invariants']} |"
         )
-    (output / "summary.md").write_text("\n".join(rows) + "\n")
+    (output / "summary.md").write_text("\n".join(rows) + "\n", encoding="utf-8")
     return int(
         any(
             not item["measurement_complete"]

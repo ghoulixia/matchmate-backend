@@ -30,6 +30,10 @@ class SessionError(Exception):
 
 
 class SessionRepository(MatchingRequestWriter, Protocol):
+    def lock_users(self, user_ids: tuple[int, ...]) -> None: ...
+
+    def lock_session(self, session_id: int) -> None: ...
+
     def venue_is_active(self, venue_id: int) -> bool | None: ...
 
     def has_accepted_overlap(

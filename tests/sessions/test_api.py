@@ -2,13 +2,35 @@ import pytest
 from sqlalchemy import select
 
 from app.db.matching_request_writer import SqlAlchemyMatchingRequestWriter
-from app.db.models import MatchingRequestModel, ParticipationModel, SessionModel
+from app.db.models import MatchingRequestModel, ParticipationModel, SessionModel, UserModel
 from app.db.session import create_db_engine, create_session_factory
 from app.features.sessions.participation_dependencies import provide_participation_service
 from app.main import app
 
 
-def test_actual_routes_with_jwt_and_full_response(client, auth_headers, game_data):
+def test_invalid_create_body_does_not_wait_for_database_write_lock(
+    client, auth_headers, game_data, db_engine
+):
+    with db_engine.connect() as blocker:
+        if db_engine.dialect.name == "sqlite":
+            blocker.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            blocker.execute(
+                select(UserModel.id).where(UserModel.id == game_data["host"]).with_for_update()
+            )
+        response = client.post(
+            "/sessions",
+            json={},
+            headers=auth_headers(game_data["host"]),
+        )
+        blocker.rollback()
+
+    assert response.status_code == 422
+
+
+def test_actual_routes_with_jwt_and_full_response(
+    client, auth_headers, game_data, db_session_factory
+):
     player = auth_headers(game_data["player"])
     host = auth_headers(game_data["host"])
     response = client.post(
@@ -49,9 +71,13 @@ def test_actual_routes_with_jwt_and_full_response(client, auth_headers, game_dat
     assert approved.status_code == 200, approved.text
     assert approved.json()["session"]["accepted_count"] == 2
     assert approved.json()["can_decide"] is False
+    with db_session_factory() as session:
+        assert session.get(SessionModel, game_data["first"]).accepted_count == 2
     withdrawn = client.delete(route, headers=player)
     assert withdrawn.status_code == 200 and withdrawn.json()["status"] == "CANCELLED"
     assert withdrawn.json()["session"]["remaining_capacity"] == 3
+    with db_session_factory() as session:
+        assert session.get(SessionModel, game_data["first"]).accepted_count == 1
     assert client.delete(route, headers=player).json() == withdrawn.json()
 
 
@@ -138,12 +164,23 @@ def test_error_mapping_and_envelope(client, auth_headers, game_data):
 def test_real_lock_timeout_returns_503(
     client, auth_headers, game_data, db_engine, make_service, db_session_factory
 ):
-    contender = create_db_engine(str(db_engine.url), busy_timeout=20)
-    factory = create_session_factory(contender)
+    contender = create_db_engine(
+        db_engine.url.render_as_string(hide_password=False), busy_timeout=20
+    )
+    exec_options = db_engine.get_execution_options()
+    contender_bound = contender.execution_options(**exec_options) if exec_options else contender
+    factory = create_session_factory(contender_bound)
     app.dependency_overrides[provide_participation_service] = lambda: make_service(factory=factory)
     try:
         with db_engine.connect() as blocker:
-            blocker.exec_driver_sql("BEGIN IMMEDIATE")
+            if db_engine.dialect.name == "sqlite":
+                blocker.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                blocker.execute(
+                    select(UserModel.id)
+                    .where(UserModel.id == game_data["player"])
+                    .with_for_update()
+                )
             response = client.post(
                 "/participations",
                 json={"session_id": game_data["first"]},

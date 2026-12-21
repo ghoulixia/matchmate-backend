@@ -1,9 +1,11 @@
 from fastapi import Depends, Request
 
+from app.cache import get_cache
+from app.config import get_env_int
 from app.db.session import create_session_factory, engine
 from app.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.domain.errors import DatabaseBusyError, DomainError
-from app.domain.ports import Clock
+from app.domain.ports import CacheBackend, Clock
 from app.domain.time_rules import SystemClock
 from app.features.discovery.repository import (
     SqlAlchemyDiscoveryRepository,
@@ -27,12 +29,16 @@ def provide_uow() -> SqlAlchemyUnitOfWork:
 def provide_discovery_service(
     uow: SqlAlchemyUnitOfWork = Depends(provide_uow),
     clock: Clock = Depends(provide_clock),
+    cache: CacheBackend = Depends(get_cache),
 ) -> DiscoveryService:
     return DiscoveryService(
         uow=uow,
         clock=clock,
         discovery_repo=SqlAlchemyDiscoveryRepository(uow),
         matching_repo=SqlAlchemyMatchingRepository(uow),
+        cache=cache,
+        venues_ttl=get_env_int("CACHE_TTL_VENUES_SECONDS", 300, minimum=0),
+        sessions_ttl=get_env_int("CACHE_TTL_SESSIONS_SECONDS", 15, minimum=0),
     )
 
 

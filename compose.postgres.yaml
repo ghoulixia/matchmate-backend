@@ -1,6 +1,0 @@
-# Override để chuyển API sang dùng PostgreSQL trong Docker Compose (dùng sau khi ghép nhánh DB Pha 2):
-#   docker compose -f compose.yaml -f compose.postgres.yaml up --build -d
-services:
-  api:
-    environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-matchmate}:${POSTGRES_PASSWORD:-matchmate}@postgres:5432/${POSTGRES_DB:-matchmate}

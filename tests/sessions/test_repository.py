@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.models import ParticipationModel
+from app.db.models import ParticipationModel, SessionModel
 from app.features.sessions.participation_repository import SqlAlchemyParticipationRepository
 
 START = datetime(2030, 11, 1, 12, tzinfo=timezone.utc)
@@ -11,6 +11,7 @@ START = datetime(2030, 11, 1, 12, tzinfo=timezone.utc)
 
 def test_count_includes_host_and_ignores_pending(db_session_factory, game_data):
     with db_session_factory() as session:
+        session.get(SessionModel, game_data["first"]).accepted_count += 1
         session.add_all(
             [
                 ParticipationModel(
